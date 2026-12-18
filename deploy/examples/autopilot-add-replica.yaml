@@ -1,0 +1,20 @@
+apiVersion: autopilot.ksp.io/v1
+kind: AutopilotRule
+metadata:
+  name: replicas-under-replicated
+  namespace: default
+spec:
+  selector: "volume:*"
+  conditions:
+    - metric: replication_factor
+      operator: "<"
+      threshold: 2
+  actions:
+    - type: addReplica
+      parameters:
+        increment: "1"
+        max_replication_factor: "5"
+  cooldownSeconds: 120
+  enabled: true
+  dryRun: false
+  approvalRequired: false

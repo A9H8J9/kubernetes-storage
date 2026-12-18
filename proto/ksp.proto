@@ -1,0 +1,679 @@
+syntax = "proto3";
+
+package ksp.v1;
+
+// ---------------------------------------------------------------------------
+// Shared inventory types
+// ---------------------------------------------------------------------------
+
+message DeviceInfo {
+  string name = 1;
+  string sysfs_path = 2;
+  string dev_path = 3;
+  string major_minor = 4;
+  uint64 size_bytes = 5;
+  string kind = 6;
+  optional string parent = 7;
+  optional uint32 logical_sector_size = 8;
+  optional uint32 physical_sector_size = 9;
+  optional bool rotational = 10;
+  optional bool removable = 11;
+  optional string model = 12;
+  optional string serial = 13;
+  optional string wwid = 14;
+  repeated string mount_points = 15;
+  repeated string filesystems = 16;
+  repeated string stable_ids = 17;
+  bool usable_as_storage = 18;
+  string reason_not_usable = 19;
+}
+
+message MountEntry {
+  uint64 mount_id = 1;
+  uint64 parent_mount_id = 2;
+  string major_minor = 3;
+  string root = 4;
+  string mount_point = 5;
+  string filesystem_type = 6;
+  string source = 7;
+}
+
+message NodeInventory {
+  string node_name = 1;
+  repeated DeviceInfo devices = 2;
+  repeated MountEntry mounts = 3;
+  string agent_version = 4;
+  int64 timestamp_ms = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Node Agent service (served on every storage node)
+// ---------------------------------------------------------------------------
+
+message Empty {}
+
+message AgentHealthRequest {}
+
+message AgentHealthResponse {
+  bool healthy = 1;
+  string node_name = 2;
+  string version = 3;
+  uint64 uptime_seconds = 4;
+}
+
+message CreateReplicaRequest {
+  string volume_id = 1;
+  string replica_id = 2;
+  uint64 size_bytes = 3;
+  uint64 epoch = 4;
+}
+
+message ReplicaDescriptor {
+  string volume_id = 1;
+  string replica_id = 2;
+  string node_name = 3;
+  uint64 size_bytes = 4;
+  uint64 epoch = 5;
+  string status = 6;
+  string error = 7;
+  string pool_path = 8;
+}
+
+message DeleteReplicaRequest {
+  string volume_id = 1;
+  string replica_id = 2;
+  uint64 epoch = 3;
+}
+
+message DeleteReplicaResponse {
+  bool deleted = 1;
+  string error = 2;
+}
+
+message ExpandReplicaRequest {
+  string volume_id = 1;
+  string replica_id = 2;
+  uint64 size_bytes = 3;
+  uint64 epoch = 4;
+}
+
+message RollbackExpandReplicaRequest {
+  string volume_id = 1;
+  string replica_id = 2;
+  uint64 size_bytes = 3;
+  uint64 epoch = 4;
+}
+
+message WriteBlocksRequest {
+  string volume_id = 1;
+  string replica_id = 2;
+  uint64 epoch = 3;
+  uint64 offset = 4;
+  bytes data = 5;
+  uint64 seq = 6;
+  string request_id = 7;
+  string owner_node = 8;
+  string lease_id = 9;
+  string fencing_token = 10;
+}
+
+message WriteBlocksResponse {
+  bool ok = 1;
+  bool stale_epoch = 2;
+  string error = 3;
+  uint64 written = 4;
+  uint64 applied_seq = 5;
+  bool out_of_order = 6;
+}
+
+message ReadBlocksRequest {
+  string volume_id = 1;
+  string replica_id = 2;
+  uint64 offset = 3;
+  uint32 length = 4;
+  uint64 epoch = 5;
+  uint64 min_seq = 6;
+  string owner_node = 7;
+  string lease_id = 8;
+  string fencing_token = 9;
+}
+
+message ReadBlocksResponse {
+  bool ok = 1;
+  string error = 2;
+  bytes data = 3;
+  uint64 applied_seq = 4;
+  uint64 epoch = 5;
+}
+
+message ReplicaStatusRequest {
+  string volume_id = 1;
+  string replica_id = 2;
+}
+
+message ReplicaStatusResponse {
+  bool ok = 1;
+  string error = 2;
+  ReplicaDescriptor replica = 3;
+  uint64 checksum = 4;
+  uint64 applied_seq = 5;
+  string lease_id = 6;
+}
+
+message SetLeaseRequest {
+  string volume_id = 1;
+  uint64 epoch = 2;
+  string owner_node = 3;
+  string lease_id = 4;
+  string fencing_token = 5;
+}
+
+message SetLeaseResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message ListReplicasRequest {
+  string volume_id = 1;
+}
+
+message ListReplicasResponse {
+  repeated ReplicaDescriptor replicas = 1;
+}
+
+message PrepareSnapshotRequest {
+  string snapshot_id = 1;
+  string volume_id = 2;
+  uint64 committed_seq = 3;
+}
+
+message CommitSnapshotRequest {
+  string snapshot_id = 1;
+}
+
+message AgentDeleteSnapshotRequest {
+  string snapshot_id = 1;
+}
+
+message AgentDeleteSnapshotResponse {
+  bool deleted = 1;
+  string error = 2;
+}
+
+message SnapshotResponse {
+  bool ok = 1;
+  string error = 2;
+  string snapshot_id = 3;
+  string volume_id = 4;
+  uint64 size_bytes = 5;
+  uint64 committed_seq = 6;
+  bool committed = 7;
+}
+
+message ReadSnapshotRequest {
+  string snapshot_id = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+}
+
+message ReadSnapshotResponse {
+  bool ok = 1;
+  string error = 2;
+  bytes data = 3;
+  uint64 committed_seq = 4;
+}
+
+message CloneReplicaRequest {
+  string volume_id = 1;
+  string snapshot_id = 2;
+  uint64 size_bytes = 3;
+  uint64 epoch = 4;
+}
+
+service NodeAgent {
+  rpc Health(AgentHealthRequest) returns (AgentHealthResponse);
+  rpc GetInventory(Empty) returns (NodeInventory);
+  rpc GetNodeMetrics(GetNodeMetricsRequest) returns (GetNodeMetricsResponse);
+  rpc CreateReplica(CreateReplicaRequest) returns (ReplicaDescriptor);
+  rpc DeleteReplica(DeleteReplicaRequest) returns (DeleteReplicaResponse);
+  rpc ExpandReplica(ExpandReplicaRequest) returns (ReplicaDescriptor);
+  rpc RollbackExpandReplica(RollbackExpandReplicaRequest) returns (ReplicaDescriptor);
+  rpc WriteBlocks(WriteBlocksRequest) returns (WriteBlocksResponse);
+  rpc ReadBlocks(ReadBlocksRequest) returns (ReadBlocksResponse);
+  rpc ReplicaStatus(ReplicaStatusRequest) returns (ReplicaStatusResponse);
+  rpc ListReplicas(ListReplicasRequest) returns (ListReplicasResponse);
+  rpc SetLease(SetLeaseRequest) returns (SetLeaseResponse);
+  rpc PrepareSnapshot(PrepareSnapshotRequest) returns (SnapshotResponse);
+  rpc CommitSnapshot(CommitSnapshotRequest) returns (SnapshotResponse);
+  rpc DeleteSnapshot(AgentDeleteSnapshotRequest) returns (AgentDeleteSnapshotResponse);
+  rpc ReadSnapshot(ReadSnapshotRequest) returns (ReadSnapshotResponse);
+  rpc CloneReplica(CloneReplicaRequest) returns (ReplicaDescriptor);
+}
+
+// ---------------------------------------------------------------------------
+// Control Plane service
+// ---------------------------------------------------------------------------
+
+message RegisterNodeRequest {
+  string node_name = 1;
+  string address = 2;
+  NodeInventory inventory = 3;
+  uint64 storage_capacity_bytes = 4;
+  string pool_dir = 5;
+  string host = 6;
+  string rack = 7;
+  string availability_zone = 8;
+}
+
+message RegisterNodeResponse {
+  bool accepted = 1;
+  string message = 2;
+  uint64 heartbeat_interval_ms = 3;
+  uint64 assigned_epoch = 4;
+}
+
+message HeartbeatRequest {
+  string node_name = 1;
+  uint64 observed_epoch = 2;
+  repeated ReplicaHealth replicas = 3;
+}
+
+message ReplicaHealth {
+  string volume_id = 1;
+  string replica_id = 2;
+  string status = 3;
+  uint64 epoch = 4;
+  uint64 used_bytes = 5;
+  string error = 6;
+}
+
+message HeartbeatResponse {
+  bool accepted = 1;
+  string message = 2;
+}
+
+message CreateVolumeRequest {
+  string name = 1;
+  uint64 size_bytes = 2;
+  uint32 replication_factor = 3;
+  string storage_class = 4;
+  string access_mode = 5;
+  string filesystem_type = 6;
+  repeated string allowed_nodes = 7;
+}
+
+message VolumeDescriptor {
+  string id = 1;
+  string name = 2;
+  uint64 size_bytes = 3;
+  uint32 replication_factor = 4;
+  string storage_class = 5;
+  string access_mode = 6;
+  string filesystem_type = 7;
+  string status = 8;
+  string condition = 9;
+  repeated ReplicaDescriptor replicas = 10;
+  uint64 epoch = 11;
+  int64 created_at_ms = 12;
+  string attached_node = 13;
+  string error = 14;
+  repeated string allowed_nodes = 15;
+}
+
+message DeleteVolumeRequest {
+  string volume_id = 1;
+}
+
+message DeleteVolumeResponse {
+  bool deleted = 1;
+  string error = 2;
+}
+
+message ExpandVolumeRequest {
+  string volume_id = 1;
+  uint64 size_bytes = 2;
+}
+
+message GetVolumeRequest {
+  string volume_id = 1;
+}
+
+message GetVolumeResponse {
+  VolumeDescriptor volume = 1;
+}
+
+message ListVolumesRequest {}
+
+message ListVolumesResponse {
+  repeated VolumeDescriptor volumes = 1;
+}
+
+message AttachVolumeRequest {
+  string volume_id = 1;
+  string node_name = 2;
+}
+
+message AttachVolumeResponse {
+  bool attached = 1;
+  string node_name = 2;
+  string error = 3;
+}
+
+message DetachVolumeRequest {
+  string volume_id = 1;
+  string node_name = 2;
+}
+
+message DetachVolumeResponse {
+  bool detached = 1;
+  string error = 2;
+}
+
+message NodeSummary {
+  string name = 1;
+  string address = 2;
+  string status = 3;
+  uint64 capacity_bytes = 4;
+  uint64 used_bytes = 5;
+  uint32 device_count = 6;
+  string host = 7;
+  string rack = 8;
+  string availability_zone = 9;
+}
+
+message ClusterStatusRequest {}
+
+message ClusterStatusResponse {
+  repeated NodeSummary nodes = 1;
+  uint64 total_capacity_bytes = 2;
+  uint64 used_capacity_bytes = 3;
+  uint32 volume_count = 4;
+  uint64 next_epoch = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: metrics collection, autopilot rules and actions
+// ---------------------------------------------------------------------------
+
+message MetricQuery {
+  string metric = 1;
+  string resource_type = 2;
+  string resource_id = 3;
+  string node_name = 4;
+}
+
+message MetricData {
+  string metric = 1;
+  string resource_type = 2;
+  string resource_id = 3;
+  string node_name = 4;
+  double value = 5;
+  int64 timestamp_ms = 6;
+  map<string, string> labels = 7;
+}
+
+message GetMetricsRequest {
+  MetricQuery query = 1;
+}
+
+message GetMetricsResponse {
+  repeated MetricData metrics = 1;
+  int64 collected_at_ms = 2;
+}
+
+message NodeVolumeMetrics {
+  string volume_id = 1;
+  uint64 size_bytes = 2;
+  uint64 allocated_bytes = 3;
+  uint64 used_bytes = 4;
+  double used_percent = 5;
+  uint64 epoch = 6;
+}
+
+message GetNodeMetricsRequest {
+  string node_name = 1;
+}
+
+message GetNodeMetricsResponse {
+  string node_name = 1;
+  int64 collected_at_ms = 2;
+  uint64 pool_capacity_bytes = 3;
+  uint64 pool_used_bytes = 4;
+  uint64 pool_free_bytes = 5;
+  double pool_used_percent = 6;
+  repeated NodeVolumeMetrics volumes = 7;
+  string error = 8;
+}
+
+message AutopilotCondition {
+  string metric = 1;
+  string operator = 2;
+  double threshold = 3;
+}
+
+message AutopilotAction {
+  string action_id = 1;
+  string rule_name = 2;
+  string action_type = 3;
+  string target_type = 4;
+  string target_id = 5;
+  string status = 6;
+  bool dry_run = 7;
+  bool approval_required = 8;
+  string message = 9;
+  map<string, string> parameters = 10;
+  int64 timestamp_ms = 11;
+  string error = 12;
+  string previous_state = 13;
+  string new_state = 14;
+}
+
+message AutopilotRule {
+  string name = 1;
+  string namespace = 2;
+  string selector = 3;
+  repeated AutopilotCondition conditions = 4;
+  repeated AutopilotAction actions = 5;
+  uint64 cooldown_seconds = 6;
+  bool enabled = 7;
+  bool dry_run = 8;
+  bool approval_required = 9;
+}
+
+message GetAutopilotRulesRequest {}
+
+message GetAutopilotRulesResponse {
+  repeated AutopilotRule rules = 1;
+}
+
+message GetAutopilotHistoryRequest {
+  uint32 limit = 1;
+  string rule_name = 2;
+}
+
+message GetAutopilotHistoryResponse {
+  repeated AutopilotAction actions = 1;
+}
+
+message ExecuteAutopilotActionRequest {
+  string action_id = 1;
+  string rule_name = 2;
+  string action_type = 3;
+  string target_type = 4;
+  string target_id = 5;
+  map<string, string> parameters = 6;
+  bool dry_run = 7;
+  bool approval_required = 8;
+  bool approved = 9;
+}
+
+message ExecuteAutopilotActionResponse {
+  bool executed = 1;
+  bool dry_run = 2;
+  string status = 3;
+  string message = 4;
+  AutopilotAction action = 5;
+  string error = 6;
+}
+
+message DeleteAutopilotRuleRequest {
+  string name = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Volume data route (used by the NBD data path)
+// ---------------------------------------------------------------------------
+
+message VolumeRouteReplica {
+  string node_id = 1;
+  string replica_id = 2;
+  string endpoint = 3;
+}
+
+message VolumeRoute {
+  string volume_id = 1;
+  uint64 epoch = 2;
+  uint64 size_bytes = 3;
+  uint32 replication_factor = 4;
+  repeated VolumeRouteReplica replicas = 5;
+}
+
+message GetVolumeRouteRequest {
+  string volume_id = 1;
+}
+
+message GetVolumeRouteResponse {
+  VolumeRoute route = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Volume leases (single-writer fencing)
+// ---------------------------------------------------------------------------
+
+message AcquireLeaseRequest {
+  string volume_id = 1;
+  string node_name = 2;
+  string request_id = 3;
+}
+
+message RenewLeaseRequest {
+  string volume_id = 1;
+  string node_name = 2;
+  string lease_id = 3;
+  uint64 committed_seq = 4;
+}
+
+message ReleaseLeaseRequest {
+  string volume_id = 1;
+  string node_name = 2;
+  string lease_id = 3;
+}
+
+message LeaseDescriptor {
+  string volume_id = 1;
+  string owner_node = 2;
+  uint64 epoch = 3;
+  string lease_id = 4;
+  string fencing_token = 5;
+  int64 expires_at_ms = 6;
+  uint64 ttl_ms = 7;
+}
+
+message GetLeaseRequest {
+  string volume_id = 1;
+}
+
+message GetLeaseResponse {
+  LeaseDescriptor lease = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots, clones and group snapshots
+// ---------------------------------------------------------------------------
+
+message SnapshotInfo {
+  string snapshot_id = 1;
+  string volume_id = 2;
+  string name = 3;
+  int64 created_at_ms = 4;
+  uint64 size_bytes = 5;
+  uint64 committed_seq = 6;
+  uint64 epoch = 7;
+  string group_id = 8;
+}
+
+message CreateSnapshotRequest {
+  string volume_id = 1;
+  string name = 2;
+}
+
+message DeleteSnapshotRequest {
+  string snapshot_id = 1;
+}
+
+message ListSnapshotsRequest {
+  string volume_id = 1;
+}
+
+message ListSnapshotsResponse {
+  repeated SnapshotInfo snapshots = 1;
+}
+
+message CreateCloneRequest {
+  string name = 1;
+  string snapshot_id = 2;
+}
+
+message SnapshotGroupEntry {
+  string volume_id = 1;
+  string snapshot_id = 2;
+}
+
+message SnapshotGroup {
+  string group_id = 1;
+  string name = 2;
+  int64 created_at_ms = 3;
+  uint64 committed_seq = 4;
+  repeated SnapshotGroupEntry snapshots = 5;
+}
+
+message CreateGroupSnapshotRequest {
+  string name = 1;
+  repeated string volume_ids = 2;
+}
+
+message DeleteGroupSnapshotRequest {
+  string group_id = 1;
+}
+
+service ControlPlane {
+  rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc CreateVolume(CreateVolumeRequest) returns (VolumeDescriptor);
+  rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
+  rpc ExpandVolume(ExpandVolumeRequest) returns (VolumeDescriptor);
+  rpc GetVolume(GetVolumeRequest) returns (GetVolumeResponse);
+  rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse);
+  rpc AttachVolume(AttachVolumeRequest) returns (AttachVolumeResponse);
+  rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
+  rpc GetClusterStatus(ClusterStatusRequest) returns (ClusterStatusResponse);
+  rpc GetVolumeRoute(GetVolumeRouteRequest) returns (GetVolumeRouteResponse);
+  rpc AcquireLease(AcquireLeaseRequest) returns (LeaseDescriptor);
+  rpc RenewLease(RenewLeaseRequest) returns (LeaseDescriptor);
+  rpc ReleaseLease(ReleaseLeaseRequest) returns (Empty);
+  rpc GetLease(GetLeaseRequest) returns (GetLeaseResponse);
+  rpc CreateSnapshot(CreateSnapshotRequest) returns (SnapshotInfo);
+  rpc DeleteSnapshot(DeleteSnapshotRequest) returns (Empty);
+  rpc ListSnapshots(ListSnapshotsRequest) returns (ListSnapshotsResponse);
+  rpc CreateClone(CreateCloneRequest) returns (VolumeDescriptor);
+  rpc CreateGroupSnapshot(CreateGroupSnapshotRequest) returns (SnapshotGroup);
+  rpc DeleteGroupSnapshot(DeleteGroupSnapshotRequest) returns (Empty);
+  rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse);
+  rpc GetNodeMetrics(GetNodeMetricsRequest) returns (GetNodeMetricsResponse);
+  rpc GetAutopilotRules(GetAutopilotRulesRequest) returns (GetAutopilotRulesResponse);
+  rpc GetAutopilotHistory(GetAutopilotHistoryRequest) returns (GetAutopilotHistoryResponse);
+  rpc ExecuteAutopilotAction(ExecuteAutopilotActionRequest) returns (ExecuteAutopilotActionResponse);
+  rpc ApplyAutopilotRule(AutopilotRule) returns (AutopilotRule);
+  rpc DeleteAutopilotRule(DeleteAutopilotRuleRequest) returns (Empty);
+  rpc Reconcile(Empty) returns (Empty);
+}

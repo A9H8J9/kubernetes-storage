@@ -1,0 +1,20 @@
+apiVersion: autopilot.ksp.io/v1
+kind: AutopilotRule
+metadata:
+  name: expand-pressured-pools
+  namespace: default
+spec:
+  selector: "pool:*"
+  conditions:
+    - metric: pool_used_percent
+      operator: ">="
+      threshold: 75
+  actions:
+    - type: expandPool
+      parameters:
+        increment_percent: "25"
+        max_capacity_bytes: "34359738368"
+  cooldownSeconds: 300
+  enabled: true
+  dryRun: false
+  approvalRequired: false

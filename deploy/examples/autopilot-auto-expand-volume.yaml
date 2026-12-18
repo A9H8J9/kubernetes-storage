@@ -1,0 +1,19 @@
+apiVersion: autopilot.ksp.io/v1
+kind: AutopilotRule
+metadata:
+  name: auto-expand-volumes
+  namespace: default
+spec:
+  selector: "volume:*"
+  conditions:
+    - metric: volume_used_percent
+      operator: ">"
+      threshold: 80
+  actions:
+    - type: expandVolume
+      parameters:
+        increment_percent: "20"
+  cooldownSeconds: 300
+  enabled: true
+  dryRun: false
+  approvalRequired: false

@@ -1,0 +1,19 @@
+apiVersion: autopilot.ksp.io/v1
+kind: AutopilotRule
+metadata:
+  name: pool-pressure-alert
+  namespace: default
+spec:
+  selector: "pool:*"
+  conditions:
+    - metric: pool_used_percent
+      operator: ">"
+      threshold: 85
+  actions:
+    - type: alert
+      parameters:
+        message: "storage pool usage is above 85%"
+  cooldownSeconds: 60
+  enabled: true
+  dryRun: false
+  approvalRequired: false

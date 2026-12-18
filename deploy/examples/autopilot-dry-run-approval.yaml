@@ -1,0 +1,19 @@
+apiVersion: autopilot.ksp.io/v1
+kind: AutopilotRule
+metadata:
+  name: dry-run-approval-expand
+  namespace: default
+spec:
+  selector: "volume:*"
+  conditions:
+    - metric: volume_used_percent
+      operator: ">"
+      threshold: 90
+  actions:
+    - type: expandVolume
+      parameters:
+        increment_percent: "25"
+  cooldownSeconds: 600
+  enabled: true
+  dryRun: true
+  approvalRequired: true

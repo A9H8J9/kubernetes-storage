@@ -1,0 +1,62 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ksp-operator
+  namespace: ksp-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ksp-operator
+rules:
+  - apiGroups: ["storage.ksp.io"]
+    resources:
+      - storageclusters
+      - storagenodes
+      - storagepools
+      - storagevolumes
+      - volumesnapshots
+      - volumegroupsnapshots
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["storage.ksp.io"]
+    resources:
+      - storageclusters/status
+      - storagenodes/status
+      - storagepools/status
+      - storagevolumes/status
+      - volumesnapshots/status
+      - volumegroupsnapshots/status
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["autopilot.ksp.io"]
+    resources:
+      - autopilotrules
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["autopilot.ksp.io"]
+    resources:
+      - autopilotrules/status
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ksp-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ksp-operator
+subjects:
+  - kind: ServiceAccount
+    name: ksp-operator
+    namespace: ksp-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ksp-controller
+  namespace: ksp-system
+---
+# The controller talks to node agents over gRPC. No Kubernetes API access is
+# needed by the agent, controller or CSI node plugin.

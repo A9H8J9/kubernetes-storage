@@ -1,0 +1,204 @@
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: storage.ksp.io
+spec:
+  attachRequired: true
+  podInfoOnMount: false
+  volumeLifecycleModes:
+    - Persistent
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ksp-standard
+provisioner: storage.ksp.io
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+parameters:
+  replication_factor: "1"
+  storage_class: "standard"
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ksp-csi-node
+  namespace: ksp-system
+  labels:
+    app.kubernetes.io/name: kubernetes-storage
+    app.kubernetes.io/component: csi-node
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kubernetes-storage
+      app.kubernetes.io/component: csi-node
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kubernetes-storage
+        app.kubernetes.io/component: csi-node
+    spec:
+      hostNetwork: true
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: csi
+          image: kubernetes-storage:dev
+          imagePullPolicy: IfNotPresent
+          args: ["csi", "--socket", "/csi/csi.sock"]
+          # Loop devices, mkfs, mount and resize2fs need root and host access.
+          securityContext:
+            privileged: true
+          env:
+            - name: KSP_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: KSP_POOL_ROOT
+              value: /var/lib/ksp/pools
+            - name: KSP_DATA_DIR
+              value: /var/lib/ksp
+            - name: KSP_CONTROL_PLANE_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: ksp-config
+                  key: control_plane_endpoint
+            - name: KSP_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ksp-auth
+                  key: token
+                  optional: true
+            # Explicitly opt in to loop-device mount operations.
+            - name: KSP_ENABLE_LOOP_MOUNTS
+              value: "true"
+          volumeMounts:
+            - name: csi-socket
+              mountPath: /csi
+            - name: kubelet
+              mountPath: /var/lib/kubelet
+              mountPropagation: Bidirectional
+            - name: pools
+              mountPath: /var/lib/ksp
+            - name: dev
+              mountPath: /dev
+      volumes:
+        - name: csi-socket
+          hostPath:
+            path: /var/lib/kubelet/plugins/storage.ksp.io
+            type: DirectoryOrCreate
+        - name: kubelet
+          hostPath:
+            path: /var/lib/kubelet
+        - name: pools
+          hostPath:
+            path: /var/lib/ksp
+        - name: dev
+          hostPath:
+            path: /dev
+---
+# Minimal CSI controller plugin Deployment. It exposes the controller service on
+# a hostPath socket and requires the CSI external-provisioner sidecar for
+# dynamic provisioning in a production cluster; that sidecar and the node
+# registrar are not included in this manifest yet.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ksp-csi-controller
+  namespace: ksp-system
+  labels:
+    app.kubernetes.io/name: kubernetes-storage
+    app.kubernetes.io/component: csi-controller
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kubernetes-storage
+      app.kubernetes.io/component: csi-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kubernetes-storage
+        app.kubernetes.io/component: csi-controller
+    spec:
+      containers:
+        - name: csi
+          image: kubernetes-storage:dev
+          imagePullPolicy: IfNotPresent
+          args: ["csi", "--socket", "/csi/csi.sock"]
+          env:
+            - name: KSP_NODE_NAME
+              value: ksp-csi-controller
+            - name: KSP_DATA_DIR
+              value: /var/lib/ksp
+            - name: KSP_POOL_ROOT
+              value: /var/lib/ksp/pools
+            - name: KSP_CONTROL_PLANE_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: ksp-config
+                  key: control_plane_endpoint
+            - name: KSP_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ksp-auth
+                  key: token
+                  optional: true
+          volumeMounts:
+            - name: csi-socket
+              mountPath: /csi
+            - name: pools
+              mountPath: /var/lib/ksp
+      volumes:
+        - name: csi-socket
+          hostPath:
+            path: /var/lib/kubelet/plugins/storage.ksp.io
+            type: DirectoryOrCreate
+        - name: pools
+          hostPath:
+            path: /var/lib/ksp
+            type: DirectoryOrCreate
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ksp-operator
+  namespace: ksp-system
+  labels:
+    app.kubernetes.io/name: kubernetes-storage
+    app.kubernetes.io/component: operator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kubernetes-storage
+      app.kubernetes.io/component: operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kubernetes-storage
+        app.kubernetes.io/component: operator
+    spec:
+      serviceAccountName: ksp-operator
+      containers:
+        - name: operator
+          image: kubernetes-storage:dev
+          imagePullPolicy: IfNotPresent
+          args: ["operator", "--namespace", "ksp-system"]
+          env:
+            - name: KSP_NODE_NAME
+              value: ksp-operator
+            - name: KSP_CONTROL_PLANE_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: ksp-config
+                  key: control_plane_endpoint
+            - name: KSP_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ksp-auth
+                  key: token
+                  optional: true
+            - name: KSP_METRICS_BIND
+              value: 0.0.0.0:9100
