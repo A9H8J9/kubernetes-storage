@@ -1,15 +1,13 @@
 //! CSI Node service.
 //!
-//! The node plugin runs on every storage node next to the agent. It stages a
-//! local volume image with a loop device and a filesystem, binds it into pod
-//! targets, reports usage and grows the filesystem on expansion.
-//!
-//! Important limitation: I/O from pods goes directly to the local image file
-//! through the loop device. The replicated engine is used by the control
-//! plane data path (`write_data`/`read_data`) and tests, not by pod I/O.
+//! The node plugin runs on every storage node next to the agent. By default it
+//! stages a replicated NBD export (`/dev/nbdN`) of the volume and mounts it
+//! into pod targets. With `KSP_DATA_PATH=loop` it stages the local LVM logical
+//! volume (`/dev/<vg>/<lv>`) directly. Pod I/O routed through the NBD exporter
+//! goes through the control plane's replication path; the loop compatibility
+//! path goes directly to the local LV.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -21,7 +19,6 @@ use crate::core::domain::MIB;
 use crate::core::error::AppError;
 use crate::core::ids::validate_path_component;
 use crate::csi::node_mount::{MountBackend, VolumeStats};
-use crate::engine::pool::volume_data_path;
 use crate::nbd::BlockExporter;
 use crate::observability::Metrics;
 use crate::proto::csi::node_server::Node;
@@ -38,6 +35,7 @@ use crate::proto::csi::{
     NodeUnstageVolumeRequest, NodeUnstageVolumeResponse, VolumeCapability, VolumeCondition,
     VolumeUsage,
 };
+use crate::storage::lvm::LvmConfig;
 
 /// Validates that this node holds an unexpired attachment lease for a volume
 /// before NodeStageVolume exposes it.
@@ -108,11 +106,11 @@ impl AttachmentLeaseValidator for GrpcLeaseValidator {
 #[derive(Clone)]
 pub struct CsiNode {
     node_name: String,
-    pool_dir: PathBuf,
     agent: Arc<AgentService>,
     backend: Arc<dyn MountBackend>,
     exporter: Option<Arc<dyn BlockExporter>>,
     lease_validator: Option<Arc<dyn AttachmentLeaseValidator>>,
+    lvm: Option<LvmConfig>,
     published: Arc<Mutex<BTreeMap<String, String>>>,
     metrics: Arc<Metrics>,
 }
@@ -120,25 +118,24 @@ pub struct CsiNode {
 impl CsiNode {
     pub fn new(
         node_name: impl Into<String>,
-        pool_dir: impl Into<PathBuf>,
         agent: Arc<AgentService>,
         backend: Arc<dyn MountBackend>,
         metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             node_name: node_name.into(),
-            pool_dir: pool_dir.into(),
             agent,
             backend,
             exporter: None,
             lease_validator: None,
+            lvm: None,
             published: Arc::new(Mutex::new(BTreeMap::new())),
             metrics,
         }
     }
 
     /// Enables the replicated NBD data path for this node plugin. Without an
-    /// exporter the historical loop-image path is used.
+    /// exporter the local-device compatibility path stages the LVM LV device.
     pub fn with_exporter(mut self, exporter: Arc<dyn BlockExporter>) -> Self {
         self.exporter = Some(exporter);
         self
@@ -147,6 +144,13 @@ impl CsiNode {
     /// Enables attachment lease validation on the exported-device stage path.
     pub fn with_lease_validator(mut self, validator: Arc<dyn AttachmentLeaseValidator>) -> Self {
         self.lease_validator = Some(validator);
+        self
+    }
+
+    /// Configures LVM logical volume devices (`/dev/<vg>/<lv>`) for local
+    /// staging and expansion.
+    pub fn with_lvm(mut self, config: LvmConfig) -> Self {
+        self.lvm = Some(config);
         self
     }
 
@@ -209,12 +213,6 @@ impl CsiNode {
         }
     }
 
-    fn image_path(&self, volume_id: &str) -> String {
-        volume_data_path(&self.pool_dir, volume_id)
-            .to_string_lossy()
-            .to_string()
-    }
-
     pub fn do_stage(&self, request: &NodeStageVolumeRequest) -> Result<(), AppError> {
         if self.exporter.is_some() {
             return Err(AppError::FailedPrecondition(
@@ -226,15 +224,16 @@ impl CsiNode {
         let fs_type = Self::parse_fs_type(request.volume_capability.as_ref())?;
         self.agent
             .authorize_operation(Operation::MountReplica, &request.volume_id)?;
-        let image_path = self.image_path(&request.volume_id);
-        if !std::path::Path::new(&image_path).is_file() {
-            return Err(AppError::NotFound(format!(
-                "volume {} has no local replica on node {}",
-                request.volume_id, self.node_name
-            )));
-        }
-        self.backend
-            .stage(&image_path, &request.staging_target_path, &fs_type)?;
+        let lvm = self.lvm.as_ref().ok_or_else(|| {
+            AppError::FailedPrecondition("CSI node LVM configuration is required".into())
+        })?;
+        let lv = lvm.volume_lv(&request.volume_id)?;
+        let device = lvm.device_path(&lv);
+        self.backend.stage_lv(
+            &device.to_string_lossy(),
+            &request.staging_target_path,
+            &fs_type,
+        )?;
         self.metrics.counter_inc(
             crate::observability::names::VOLUME_OPS_TOTAL,
             &[("op", "node_stage")],
@@ -300,8 +299,8 @@ impl CsiNode {
     }
 
     /// Idempotently unmounts an exported device and releases it. Returns
-    /// `false` when no exporter is configured, so the caller can use the loop
-    /// path.
+    /// `false` when no exporter is configured, so the caller can use the local
+    /// LVM device path.
     async fn unstage_exported(&self, request: &NodeUnstageVolumeRequest) -> Result<bool, AppError> {
         Self::validate_volume_id(&request.volume_id)?;
         Self::validate_target_path(&request.staging_target_path, "staging_target_path")?;
@@ -336,9 +335,13 @@ impl CsiNode {
         Self::validate_target_path(&request.staging_target_path, "staging_target_path")?;
         self.agent
             .authorize_operation(Operation::MountReplica, &request.volume_id)?;
-        let image_path = self.image_path(&request.volume_id);
+        let lvm = self.lvm.as_ref().ok_or_else(|| {
+            AppError::FailedPrecondition("CSI node LVM configuration is required".into())
+        })?;
+        let lv = lvm.volume_lv(&request.volume_id)?;
+        let device = lvm.device_path(&lv);
         self.backend
-            .unstage(&image_path, &request.staging_target_path)?;
+            .unstage_lv(&device.to_string_lossy(), &request.staging_target_path)?;
         Ok(())
     }
 
@@ -416,9 +419,13 @@ impl CsiNode {
                 "online expansion of an NBD-exported volume is not supported in this phase".into(),
             ));
         }
-        let image_path = self.image_path(&request.volume_id);
+        let lvm = self.lvm.as_ref().ok_or_else(|| {
+            AppError::FailedPrecondition("CSI node LVM configuration is required".into())
+        })?;
+        let lv = lvm.volume_lv(&request.volume_id)?;
+        let device = lvm.device_path(&lv);
         self.backend
-            .expand(&image_path, &request.volume_path, &fs_type)?;
+            .expand_lv(&device.to_string_lossy(), &request.volume_path, &fs_type)?;
         let capacity = match request.capacity_range.as_ref() {
             Some(range) if range.required_bytes > 0 => {
                 (range.required_bytes as u64).div_ceil(MIB) * MIB
@@ -616,19 +623,6 @@ mod tests {
         fn is_mounted(&self, path: &str) -> bool {
             self.mounted.lock().unwrap().contains(path)
         }
-        fn stage(&self, image: &str, staging: &str, fs_type: &str) -> Result<(), AppError> {
-            self.staged.lock().unwrap().push((
-                image.to_string(),
-                staging.to_string(),
-                fs_type.to_string(),
-            ));
-            self.mounted.lock().unwrap().insert(staging.to_string());
-            Ok(())
-        }
-        fn unstage(&self, _image: &str, staging: &str) -> Result<(), AppError> {
-            self.mounted.lock().unwrap().remove(staging);
-            Ok(())
-        }
         fn publish(&self, staging: &str, target: &str, readonly: bool) -> Result<(), AppError> {
             if *self.fail_publish.lock().unwrap() {
                 return Err(AppError::Engine("publish failed".into()));
@@ -645,11 +639,42 @@ mod tests {
             self.mounted.lock().unwrap().remove(target);
             Ok(())
         }
-        fn expand(&self, _image: &str, _path: &str, _fs_type: &str) -> Result<(), AppError> {
-            Ok(())
-        }
         fn stats(&self, _path: &str) -> Result<VolumeStats, AppError> {
             Ok(self.stats.lock().unwrap().clone())
+        }
+        fn stage_lv(
+            &self,
+            device_path: &str,
+            staging_path: &str,
+            fs_type: &str,
+        ) -> Result<(), AppError> {
+            if device_path.ends_with("-v-vol-missing") {
+                return Err(AppError::NotFound(format!(
+                    "LVM device {device_path} not found"
+                )));
+            }
+            self.staged.lock().unwrap().push((
+                device_path.to_string(),
+                staging_path.to_string(),
+                fs_type.to_string(),
+            ));
+            self.mounted
+                .lock()
+                .unwrap()
+                .insert(staging_path.to_string());
+            Ok(())
+        }
+        fn unstage_lv(&self, _device_path: &str, staging_path: &str) -> Result<(), AppError> {
+            self.mounted.lock().unwrap().remove(staging_path);
+            Ok(())
+        }
+        fn expand_lv(
+            &self,
+            _device_path: &str,
+            _volume_path: &str,
+            _fs_type: &str,
+        ) -> Result<(), AppError> {
+            Ok(())
         }
         fn stage_device(
             &self,
@@ -765,11 +790,11 @@ mod tests {
         let backend = Arc::new(FakeBackend::default());
         let service = CsiNode::new(
             "node-a",
-            &pool_dir,
             agent,
             Arc::clone(&backend) as Arc<dyn MountBackend>,
             Arc::new(Metrics::new()),
-        );
+        )
+        .with_lvm(LvmConfig::default());
         let service = match exporter {
             Some(exporter) => service.with_exporter(exporter as Arc<dyn BlockExporter>),
             None => service,
@@ -817,7 +842,7 @@ mod tests {
         f.service.do_stage(&stage_request()).unwrap();
         let staged = f.backend.staged.lock().unwrap();
         assert_eq!(staged.len(), 1);
-        assert!(staged[0].0.ends_with("volumes/vol-1.img"));
+        assert_eq!(staged[0].0, "/dev/ksp/ksp-v-vol-1");
         drop(staged);
 
         let publish = NodePublishVolumeRequest {
@@ -923,11 +948,11 @@ mod tests {
         let backend = Arc::new(FakeBackend::default());
         let service = CsiNode::new(
             "node-b",
-            &pool_dir,
             agent,
             Arc::clone(&backend) as Arc<dyn MountBackend>,
             Arc::new(Metrics::new()),
-        );
+        )
+        .with_lvm(LvmConfig::default());
         let error = service.do_stage(&stage_request()).unwrap_err();
         assert!(matches!(error, AppError::PermissionDenied(_)));
     }

@@ -1,7 +1,8 @@
 //! Replicated block data path over Linux NBD.
 //!
-//! The data path is opt-in with `KSP_DATA_PATH=nbd`. The loop-based local
-//! image path remains the default and is unchanged.
+//! The replicated NBD data path is selected by default with
+//! `KSP_DATA_PATH=nbd`. `KSP_DATA_PATH=loop` selects the local-device
+//! compatibility path, which is not replicated through the NBD exporter.
 
 pub mod backend;
 pub mod device;

@@ -47,6 +47,8 @@ pub struct Authorizer {
     /// Root under which all replica data must live.
     pool_root: PathBuf,
     allow_mount_operations: bool,
+    /// LVM volume group whose logical volume devices are accepted targets.
+    lvm_vg: Option<String>,
 }
 
 impl Authorizer {
@@ -56,7 +58,15 @@ impl Authorizer {
             auth_token: None,
             pool_root: pool_root.into(),
             allow_mount_operations: false,
+            lvm_vg: None,
         }
+    }
+
+    /// Allows logical volume device targets `/dev/<vg>/<lv>` for one VG.
+    pub fn with_lvm_vg(mut self, vg: impl Into<String>) -> Self {
+        let vg = vg.into();
+        self.lvm_vg = if vg.is_empty() { None } else { Some(vg) };
+        self
     }
 
     pub fn with_token(mut self, token: Option<String>) -> Self {
@@ -115,11 +125,35 @@ impl Authorizer {
             ));
         }
         // Targets must not look like raw block device paths or escape the pool.
+        // The only accepted device targets are logical volumes in the
+        // configured LVM volume group: /dev/<vg>/<lv>.
         if target.starts_with("/dev/") {
-            return Err(AppError::PermissionDenied(format!(
-                "raw device target {target} is never accepted for {}",
-                operation.as_str()
-            )));
+            let allowed = self.lvm_vg.as_deref().is_some_and(|vg| {
+                let path = Path::new(target);
+                let Some(rest) = path.strip_prefix("/dev").ok().map(|rest| {
+                    let parts: Vec<&str> = rest
+                        .components()
+                        .filter_map(|part| part.as_os_str().to_str())
+                        .collect();
+                    parts
+                }) else {
+                    return false;
+                };
+                rest.len() == 2
+                    && rest[0] == vg
+                    && !rest[1].is_empty()
+                    && !rest[1].contains("..")
+                    && rest[1].bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'_' | b'.' | b'-')
+                    })
+            });
+            if !allowed {
+                return Err(AppError::PermissionDenied(format!(
+                    "raw device target {target} is never accepted for {}",
+                    operation.as_str()
+                )));
+            }
+            return Ok(());
         }
         if target.contains("..") || target.contains('\0') {
             return Err(AppError::PermissionDenied(
@@ -182,6 +216,31 @@ mod tests {
         assert!(
             authorizer()
                 .authorize(Operation::DeleteReplica, "/var/lib/ksp/pools/../x")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn allows_only_logical_volume_devices_of_the_configured_vg() {
+        let lvm = authorizer().with_lvm_vg("ksp");
+        assert!(
+            lvm.authorize(Operation::CreateReplica, "/dev/ksp/ksp-v-vol-1")
+                .is_ok()
+        );
+        for bad in [
+            "/dev/sda",
+            "/dev/ksp/../x",
+            "/dev/other/ksp-v-vol-1",
+            "/dev/ksp",
+        ] {
+            assert!(
+                lvm.authorize(Operation::CreateReplica, bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert!(
+            authorizer()
+                .authorize(Operation::CreateReplica, "/dev/ksp/ksp-v-vol-1")
                 .is_err()
         );
     }

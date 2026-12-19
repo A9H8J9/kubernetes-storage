@@ -28,13 +28,14 @@ Status values: Done, Partial, Planned.
 ## Phase 6: Replication
 - Done for control-plane data path. Fencing epochs, quorum writes, parallel
   writes, sync with checksum, expand quorum, rebuild.
-- Done for pod I/O (Phase 2, Steps 2.1-2.5): opt-in `KSP_DATA_PATH=nbd` routes
-  block I/O through the replication coordinator with per-write sequence
-  numbers, committed-sequence quorum reads, per-volume leases with TTL and
-  fencing tokens, CSI attachment lease validation, failure-domain placement
-  and end-to-end failure recovery tests.
-- Remaining: privileged kernel NBD validation, Kind CSI validation and default
-  enablement.
+- Done for pod I/O (Phase 2, Steps 2.1-2.5): `KSP_DATA_PATH=nbd` is now the
+  default and routes block I/O through the replication coordinator with
+  per-write sequence numbers, committed-sequence quorum reads, per-volume
+  leases with TTL and fencing tokens, CSI attachment lease validation,
+  failure-domain placement and end-to-end failure recovery tests. The explicit
+  `KSP_DATA_PATH=loop` compatibility mode remains available for local-device
+  I/O and is not replicated.
+- Remaining: privileged kernel NBD validation and Kind CSI validation.
 
 ## Phase 7: CSI driver
 - Partial. Identity, Controller (create/delete/publish/unpublish/expand/list/
@@ -75,6 +76,24 @@ Status values: Done, Partial, Planned.
 - Remaining: NBD online expansion, Kind/privileged validation of CSI snapshot,
   clone and resize paths, automatic PVC clone provisioning in the operator.
 
+## Phase 14: LVM storage layer
+- Done. Default local storage layer is LVM: volume group + thin pool, thin
+  volumes, thin snapshots and clones, `lvextend`/`lvreduce` (with deactivate/
+  reactivate on shrink), `lvremove`, stats via `lvs`. Pool open reconciles
+  metadata against `lvs`, fails loudly on missing/undersized expected LVs and
+  removes unreferenced managed-prefix LVs left by crashes. The agent
+  provisions LVs, the CSI node plugin stages `/dev/<vg>/<lv>` with
+  `KSP_DATA_PATH=loop` or a replicated NBD export by default, and the control
+  plane distributes replicas across hosts with quorum replication, leases,
+  fencing, snapshots, clones, group snapshots, online resize and rebuild. The
+  CSI controller Deployment runs `--controller-only` without opening a local
+  pool or devices. There is no runtime non-LVM backend or `storage_backend`
+  setting; the sparse-file engine remains only as an internal test simulator
+  (`FileLvmOps` / `PoolEngine::create`).
+- Remaining: validation on real Linux hosts with `lvm2` and root, privileged
+  CSI deployment in Kind, and kernel NBD data-path validation. No runtime
+  non-LVM fallback exists; tests use `FileLvmOps` and `PoolEngine::create`.
+
 ## Phase 13: Autopilot and enhanced observability (Phase 4)
 - Done, opt-in through `KSP_ENABLE_AUTOPILOT` (default false). `AutopilotRule`
   CRD (`autopilot.ksp.io/v1`) with selector, metric conditions, cooldown,
@@ -91,8 +110,9 @@ Status values: Done, Partial, Planned.
   webhook/UI and Kind validation of autopilot/HTTP paths.
 
 ## Next steps
-1. Validate the opt-in NBD data path on a disposable privileged host (kernel
-   `nbd` module, `/dev/nbdN`, mount/I/O) and in Kind.
+1. Validate the default NBD data path on a disposable privileged host (kernel
+   `nbd` module, `/dev/nbdN`, mount/I/O) and in Kind, and keep the explicit
+   `KSP_DATA_PATH=loop` compatibility path covered by tests.
 2. Add online expansion for NBD-exported volumes and validate snapshot,
    clone, resize and autopilot CSI flows in Kind with privileged pods/sidecars.
 3. Add HA metadata (consensus) or document single-controller constraint with

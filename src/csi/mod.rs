@@ -10,4 +10,4 @@ pub use controller::CsiController;
 pub use identity::{CsiIdentity, PLUGIN_NAME};
 pub use node::CsiNode;
 pub use node_mount::{LinuxMountBackend, MountBackend, VolumeStats};
-pub use server::{serve_csi, serve_csi_with_shutdown};
+pub use server::{serve_csi, serve_csi_controller_with_shutdown, serve_csi_with_shutdown};

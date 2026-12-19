@@ -110,14 +110,27 @@ spec:
           image: kubernetes-storage:dev
           imagePullPolicy: IfNotPresent
           args: ["agent"]
+          # LVM commands (pvcreate/vgcreate/lvcreate/lvremove/lvextend) and raw
+          # block I/O on /dev/<vg>/<lv> need root and host device access.
           securityContext:
             runAsUser: 0
+            privileged: true
             readOnlyRootFilesystem: true
           env:
             - name: KSP_NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: KSP_LVM_VG
+              value: ksp
+            - name: KSP_LVM_THIN_POOL
+              value: thin
+            - name: KSP_LVM_LV_PREFIX
+              value: ksp
+            # Optional: comma-separated host devices used to create the VG on
+            # first start when it does not exist yet, e.g. /dev/sdb,/dev/sdc.
+            # - name: KSP_LVM_DEVICES
+            #   value: /dev/sdb
             - name: KSP_AGENT_BIND
               value: 0.0.0.0:7001
             - name: KSP_CONTROL_PLANE_ENDPOINT
@@ -150,10 +163,21 @@ spec:
           volumeMounts:
             - name: pools
               mountPath: /var/lib/ksp
+            - name: dev
+              mountPath: /dev
+            - name: lvm-run
+              mountPath: /run/lvm
       volumes:
         - name: pools
           hostPath:
             path: /var/lib/ksp
+            type: DirectoryOrCreate
+        - name: dev
+          hostPath:
+            path: /dev
+        - name: lvm-run
+          hostPath:
+            path: /run/lvm
             type: DirectoryOrCreate
 ---
 apiVersion: v1

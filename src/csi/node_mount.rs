@@ -1,29 +1,23 @@
 //! Mount backend for the CSI node service.
 //!
-//! `MountBackend` isolates privileged host operations (loop devices, `mount`,
-//! `mkfs`, `resize2fs`) from the CSI request handling. The real backend uses
-//! nix syscalls and fixed-argument commands only (never a shell). Tests use a
-//! pure in-memory fake.
+//! `MountBackend` isolates privileged host operations (LVM logical volume and
+//! exported NBD device staging, `mount`, `mkfs`, `resize2fs`) from the CSI
+//! request handling. The real backend uses nix syscalls and fixed-argument
+//! commands only (never a shell). Tests use a pure in-memory fake.
 //!
 //! Safety rules:
-//! - A filesystem is created only when the volume image is completely empty.
+//! - A filesystem is created only when the volume device is completely empty.
 //! - Existing unknown data is never overwritten.
-//! - Loop devices are only attached to files inside the agent pool directory.
+//! - Only validated LVM logical-volume and node-plugin NBD device paths are
+//!   accepted.
 
-use std::fs::{self, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use crate::core::error::AppError;
 use crate::core::ids::DevPath;
 use crate::storage::filesystem::MountInfoScanner;
-
-const LOOP_SET_FD: u64 = 0x4C00;
-const LOOP_CLR_FD: u64 = 0x4C01;
-const LOOP_CTL_GET_FREE: u64 = 0x4C82;
-const O_CLOEXEC: i32 = 0o2000000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VolumeStats {
@@ -36,8 +30,6 @@ pub struct VolumeStats {
 
 pub trait MountBackend: Send + Sync {
     fn is_mounted(&self, path: &str) -> bool;
-    fn stage(&self, image_path: &str, staging_path: &str, fs_type: &str) -> Result<(), AppError>;
-    fn unstage(&self, image_path: &str, staging_path: &str) -> Result<(), AppError>;
     fn publish(
         &self,
         staging_path: &str,
@@ -45,12 +37,10 @@ pub trait MountBackend: Send + Sync {
         readonly: bool,
     ) -> Result<(), AppError>;
     fn unpublish(&self, target_path: &str) -> Result<(), AppError>;
-    fn expand(&self, image_path: &str, volume_path: &str, fs_type: &str) -> Result<(), AppError>;
     fn stats(&self, volume_path: &str) -> Result<VolumeStats, AppError>;
 
-    /// Stages an exported block device (`/dev/nbdN`) instead of a local image.
-    /// The default is used by test and compatibility backends that only know
-    /// the loop-image path.
+    /// Stages an exported block device (`/dev/nbdN`). The default is used by
+    /// test backends that only know the LVM path.
     fn stage_device(
         &self,
         _device_path: &str,
@@ -78,6 +68,38 @@ pub trait MountBackend: Send + Sync {
             "mount backend does not support exported block devices".into(),
         ))
     }
+
+    /// Stages an LVM logical volume device (`/dev/<vg>/<lv>`). The real
+    /// backend formats a blank LV and mounts it; test backends can override.
+    fn stage_lv(
+        &self,
+        _device_path: &str,
+        _staging_path: &str,
+        _fs_type: &str,
+    ) -> Result<(), AppError> {
+        Err(AppError::Unavailable(
+            "mount backend does not support LVM logical volumes".into(),
+        ))
+    }
+
+    /// Unmounts a staged LVM logical volume device.
+    fn unstage_lv(&self, _device_path: &str, _staging_path: &str) -> Result<(), AppError> {
+        Err(AppError::Unavailable(
+            "mount backend does not support LVM logical volumes".into(),
+        ))
+    }
+
+    /// Grows the filesystem on an LVM logical volume device.
+    fn expand_lv(
+        &self,
+        _device_path: &str,
+        _volume_path: &str,
+        _fs_type: &str,
+    ) -> Result<(), AppError> {
+        Err(AppError::Unavailable(
+            "mount backend does not support LVM logical volumes".into(),
+        ))
+    }
 }
 
 pub struct LinuxMountBackend;
@@ -100,101 +122,6 @@ fn is_mounted_now(path: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn find_loop_by_backing(image_path: &str) -> Option<String> {
-    let canonical = fs::canonicalize(image_path).ok()?;
-    let entries = fs::read_dir("/sys/block").ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("loop") {
-            continue;
-        }
-        let backing = fs::read_to_string(format!("/sys/block/{name}/loop/backing_file")).ok()?;
-        let backing = backing.trim();
-        if let Ok(backing_path) = fs::canonicalize(backing)
-            && backing_path == canonical
-        {
-            return Some(format!("/dev/{name}"));
-        }
-    }
-    None
-}
-
-fn attach_loop(image_path: &str) -> Result<String, AppError> {
-    if let Some(existing) = find_loop_by_backing(image_path) {
-        return Ok(existing);
-    }
-    let control = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(O_CLOEXEC)
-        .open("/dev/loop-control")
-        .map_err(|error| {
-            AppError::Unavailable(format!("cannot open /dev/loop-control: {error}"))
-        })?;
-    let number = libc_ioctl(control.as_raw_fd(), LOOP_CTL_GET_FREE, 0);
-    if number < 0 {
-        return Err(AppError::Unavailable(format!(
-            "cannot allocate loop device: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let device = format!("/dev/loop{number}");
-    let loop_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(O_CLOEXEC)
-        .open(&device)
-        .map_err(|error| AppError::Unavailable(format!("cannot open {device}: {error}")))?;
-    let image_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(O_CLOEXEC)
-        .open(image_path)
-        .map_err(|error| {
-            AppError::Engine(format!("cannot open volume image {image_path}: {error}"))
-        })?;
-    let result = libc_ioctl(
-        loop_file.as_raw_fd(),
-        LOOP_SET_FD,
-        image_file.as_raw_fd() as u64,
-    );
-    if result < 0 {
-        return Err(AppError::Unavailable(format!(
-            "LOOP_SET_FD failed for {image_path}: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    Ok(device)
-}
-
-fn detach_loop(image_path: &str) {
-    let Some(device) = find_loop_by_backing(image_path) else {
-        return;
-    };
-    let Ok(loop_file) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(O_CLOEXEC)
-        .open(&device)
-    else {
-        return;
-    };
-    let result = libc_ioctl(loop_file.as_raw_fd(), LOOP_CLR_FD, 0);
-    if result < 0 {
-        tracing::warn!(
-            device = %device,
-            error = %std::io::Error::last_os_error(),
-            "could not detach loop device"
-        );
-    }
-}
-
-/// Very small ioctl wrapper so the backend does not depend on libc directly.
-fn libc_ioctl(fd: i32, request: u64, arg: u64) -> i32 {
-    unsafe { nix::libc::ioctl(fd, request as nix::libc::c_ulong, arg) }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImageState {
     Blank,
@@ -202,20 +129,7 @@ enum ImageState {
     UnknownData,
 }
 
-fn inspect_image(image_path: &str) -> Result<ImageState, AppError> {
-    use std::io::Read;
-    let mut file = fs::File::open(image_path).map_err(|error| {
-        AppError::Engine(format!("cannot open volume image {image_path}: {error}"))
-    })?;
-    let mut header = vec![0u8; 4096];
-    let read = file.read(&mut header).map_err(|error| {
-        AppError::Engine(format!("cannot read volume image {image_path}: {error}"))
-    })?;
-    header.truncate(read);
-    Ok(classify_header(&header))
-}
-
-/// Classifies the first block of a volume image or exported device.
+/// Classifies the first block of a logical volume or exported device.
 fn classify_header(header: &[u8]) -> ImageState {
     if header.iter().all(|byte| *byte == 0) {
         return ImageState::Blank;
@@ -232,18 +146,56 @@ fn classify_header(header: &[u8]) -> ImageState {
 fn inspect_device(device_path: &str) -> Result<ImageState, AppError> {
     use std::io::Read;
     let mut file = fs::File::open(device_path).map_err(|error| {
-        AppError::Engine(format!(
-            "cannot open exported device {device_path}: {error}"
-        ))
+        AppError::Engine(format!("cannot open block device {device_path}: {error}"))
     })?;
     let mut header = vec![0u8; 4096];
     let read = file.read(&mut header).map_err(|error| {
-        AppError::Engine(format!(
-            "cannot read exported device {device_path}: {error}"
-        ))
+        AppError::Engine(format!("cannot read block device {device_path}: {error}"))
     })?;
     header.truncate(read);
     Ok(classify_header(&header))
+}
+
+/// Only LVM logical volume device paths are accepted: `/dev/<vg>/<lv>` or
+/// `/dev/mapper/<name>`. Raw disks and partitions are rejected.
+fn validate_lvm_device(device_path: &str) -> Result<(), AppError> {
+    let path = Path::new(device_path);
+    if !device_path.starts_with("/dev/") || device_path.contains("..") {
+        return Err(AppError::InvalidArgument(format!(
+            "refusing to operate on non-LVM device {device_path}"
+        )));
+    }
+    let components: Vec<&str> = path
+        .strip_prefix("/dev")
+        .map(|rest| rest.iter().filter_map(|part| part.to_str()).collect())
+        .unwrap_or_default();
+    let valid = match components.as_slice() {
+        ["mapper", name] => {
+            !name.is_empty()
+                && !name.starts_with("control")
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        }
+        [vg, lv] => {
+            !vg.is_empty()
+                && !lv.is_empty()
+                && *vg != "mapper"
+                && vg.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'+' | b'.')
+                })
+                && lv.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'+' | b'.')
+                })
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(AppError::InvalidArgument(format!(
+            "refusing to operate on non-LVM device {device_path}"
+        )));
+    }
+    Ok(())
 }
 
 /// Only devices created by the node plugin are accepted here. In particular
@@ -296,67 +248,6 @@ impl MountBackend for LinuxMountBackend {
         is_mounted_now(path)
     }
 
-    fn stage(&self, image_path: &str, staging_path: &str, fs_type: &str) -> Result<(), AppError> {
-        if is_mounted_now(staging_path) {
-            return Ok(());
-        }
-        if !matches!(fs_type, "ext4" | "xfs") {
-            return Err(AppError::InvalidArgument(format!(
-                "unsupported filesystem type {fs_type}"
-            )));
-        }
-        if !Path::new(image_path).is_file() {
-            return Err(AppError::NotFound(format!(
-                "volume image {image_path} not found"
-            )));
-        }
-        fs::create_dir_all(staging_path).map_err(|error| {
-            AppError::Engine(format!(
-                "cannot create staging path {staging_path}: {error}"
-            ))
-        })?;
-        let loop_device = attach_loop(image_path)?;
-        let state = inspect_image(image_path)?;
-        let result = (|| {
-            match state {
-                ImageState::Blank => format_filesystem(&loop_device, fs_type)?,
-                ImageState::HasFilesystem => {}
-                ImageState::UnknownData => {
-                    return Err(AppError::FailedPrecondition(format!(
-                        "volume image {image_path} contains unknown data; refusing to format"
-                    )));
-                }
-            }
-            nix::mount::mount(
-                Some(loop_device.as_str()),
-                staging_path,
-                Some(fs_type),
-                nix::mount::MsFlags::empty(),
-                None::<&str>,
-            )
-            .map_err(|error| {
-                AppError::Engine(format!(
-                    "mount {loop_device} on {staging_path} failed: {error}"
-                ))
-            })
-        })();
-        if result.is_err() {
-            detach_loop(image_path);
-        }
-        result
-    }
-
-    fn unstage(&self, image_path: &str, staging_path: &str) -> Result<(), AppError> {
-        if is_mounted_now(staging_path) {
-            nix::mount::umount2(staging_path, nix::mount::MntFlags::MNT_DETACH).map_err(
-                |error| AppError::Engine(format!("umount {staging_path} failed: {error}")),
-            )?;
-        }
-        detach_loop(image_path);
-        let _ = fs::remove_dir(staging_path);
-        Ok(())
-    }
-
     fn publish(
         &self,
         staging_path: &str,
@@ -407,29 +298,6 @@ impl MountBackend for LinuxMountBackend {
         }
         let _ = fs::remove_dir(target_path);
         Ok(())
-    }
-
-    fn expand(&self, image_path: &str, volume_path: &str, fs_type: &str) -> Result<(), AppError> {
-        match fs_type {
-            "ext4" => {
-                let device = find_loop_by_backing(image_path)
-                    .or_else(|| {
-                        if Path::new(volume_path).exists() {
-                            Some(volume_path.to_string())
-                        } else {
-                            None
-                        }
-                    })
-                    .ok_or_else(|| {
-                        AppError::FailedPrecondition(format!("volume {image_path} is not attached"))
-                    })?;
-                run_command("resize2fs", &[device.as_str()])
-            }
-            "xfs" => run_command("xfs_growfs", &[volume_path]),
-            other => Err(AppError::InvalidArgument(format!(
-                "unsupported filesystem type {other}"
-            ))),
-        }
     }
 
     fn stats(&self, volume_path: &str) -> Result<VolumeStats, AppError> {
@@ -531,6 +399,88 @@ impl MountBackend for LinuxMountBackend {
             ))),
         }
     }
+
+    fn stage_lv(
+        &self,
+        device_path: &str,
+        staging_path: &str,
+        fs_type: &str,
+    ) -> Result<(), AppError> {
+        validate_lvm_device(device_path)?;
+        if is_mounted_now(staging_path) {
+            return Ok(());
+        }
+        if !matches!(fs_type, "ext4" | "xfs") {
+            return Err(AppError::InvalidArgument(format!(
+                "unsupported filesystem type {fs_type}"
+            )));
+        }
+        if !Path::new(device_path).exists() {
+            return Err(AppError::NotFound(format!(
+                "LVM device {device_path} not found"
+            )));
+        }
+        fs::create_dir_all(staging_path).map_err(|error| {
+            AppError::Engine(format!(
+                "cannot create staging path {staging_path}: {error}"
+            ))
+        })?;
+        let state = inspect_device(device_path)?;
+        let result = (|| {
+            match state {
+                ImageState::Blank => format_filesystem(device_path, fs_type)?,
+                ImageState::HasFilesystem => {}
+                ImageState::UnknownData => {
+                    return Err(AppError::FailedPrecondition(format!(
+                        "LVM device {device_path} contains unknown data; refusing to format"
+                    )));
+                }
+            }
+            nix::mount::mount(
+                Some(device_path),
+                staging_path,
+                Some(fs_type),
+                nix::mount::MsFlags::empty(),
+                None::<&str>,
+            )
+            .map_err(|error| {
+                AppError::Engine(format!(
+                    "mount {device_path} on {staging_path} failed: {error}"
+                ))
+            })
+        })();
+        if result.is_err() && is_mounted_now(staging_path) {
+            let _ = nix::mount::umount2(staging_path, nix::mount::MntFlags::MNT_DETACH);
+        }
+        result
+    }
+
+    fn unstage_lv(&self, device_path: &str, staging_path: &str) -> Result<(), AppError> {
+        validate_lvm_device(device_path)?;
+        if is_mounted_now(staging_path) {
+            nix::mount::umount2(staging_path, nix::mount::MntFlags::MNT_DETACH).map_err(
+                |error| AppError::Engine(format!("umount {staging_path} failed: {error}")),
+            )?;
+        }
+        let _ = fs::remove_dir(staging_path);
+        Ok(())
+    }
+
+    fn expand_lv(
+        &self,
+        device_path: &str,
+        volume_path: &str,
+        fs_type: &str,
+    ) -> Result<(), AppError> {
+        validate_lvm_device(device_path)?;
+        match fs_type {
+            "ext4" => run_command("resize2fs", &[device_path]),
+            "xfs" => run_command("xfs_growfs", &[volume_path]),
+            other => Err(AppError::InvalidArgument(format!(
+                "unsupported filesystem type {other}"
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -571,6 +521,28 @@ mod tests {
         assert_eq!(classify_header(&xfs), ImageState::HasFilesystem);
 
         assert_eq!(classify_header(&vec![7u8; 4096]), ImageState::UnknownData);
+    }
+
+    #[test]
+    fn lvm_device_validation_is_strict() {
+        for path in ["/dev/ksp/ksp-v-vol-1", "/dev/mapper/ksp-ksp--v--vol--1"] {
+            assert!(validate_lvm_device(path).is_ok(), "{path} should be valid");
+        }
+        for path in [
+            "/dev/sda",
+            "/dev/sda1",
+            "/dev/nvme0n1",
+            "/dev/mapper/control",
+            "/dev/loop0",
+            "/etc/passwd",
+            "/dev/../etc/passwd",
+            "/dev/ksp",
+        ] {
+            assert!(
+                validate_lvm_device(path).is_err(),
+                "{path} must be rejected"
+            );
+        }
     }
 
     #[test]

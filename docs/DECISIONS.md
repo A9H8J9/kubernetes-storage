@@ -1,5 +1,11 @@
 # Decisions
 
+> **Later update (LVM migration):** D3's sparse-image engine remains only as an
+> internal test simulator; production pools use LVM thin logical volumes. D6's
+> loop-device staging was replaced by the default replicated NBD export or
+> local LVM LV staging (`KSP_DATA_PATH=loop`) with bind mounts. See
+> `README.md` and `docs/ARCHITECTURE.md` for the current behavior.
+
 ## D1: One crate with library and binary
 - Decision: keep one crate `kubernetes-storage` with modules and one binary
   `ksp` using subcommands.

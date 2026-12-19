@@ -4,16 +4,27 @@
 # Runs the controller, three local agents and the operator as local processes,
 # then creates a StorageVolume in the Kind cluster and checks that:
 # 1. The operator creates the volume in the control plane.
-# 2. Replicas appear in the agent pool directories.
+# 2. Replicas appear as real LVM logical volumes in the configured VG
+#    (requires root, lvm2 and an existing KSP_LVM_VG).
 # 3. Status is mirrored back into the Kubernetes object.
-# 4. Deleting the object deletes the volume and removes the finalizer.
+# 4. Deleting the object deletes the LVM volume and removes the finalizer.
 #
-# This does NOT validate CSI pod mounts or loop devices.
+# This does NOT validate CSI pod mounts, NBD devices or NBD data-path I/O.
 set -euo pipefail
 
 BIN="${KSP_BIN:-./target/debug/ksp}"
 NS="${KSP_NAMESPACE:-ksp-system}"
 BASE="${KSP_TEST_DIR:-/tmp/ksp-kind-test}"
+LVM_VG="${KSP_LVM_VG:-ksp}"
+LV_PREFIX="${KSP_LVM_LV_PREFIX:-ksp}"
+if ! command -v lvs >/dev/null 2>&1; then
+  echo "FAIL: kind validation requires lvm2 (lvs not found)"
+  exit 1
+fi
+if ! lvs --noheadings -o lv_name "$LVM_VG" >/dev/null 2>&1; then
+  echo "FAIL: LVM volume group $LVM_VG not found; set KSP_LVM_VG to an existing VG created with root/lvm2"
+  exit 1
+fi
 PIDS=()
 
 cleanup() {
@@ -48,6 +59,8 @@ PIDS+=($!)
 for i in 0 1 2; do
   node="worker-$i"
   KSP_NODE_NAME="$node" \
+  KSP_LVM_VG="$LVM_VG" \
+  KSP_LVM_LV_PREFIX="$LV_PREFIX" \
   KSP_DATA_DIR="$BASE/$node" \
   KSP_POOL_ROOT="$BASE/$node/pools" \
   KSP_AGENT_BIND="127.0.0.1:3700$((i + 1))" \
@@ -96,11 +109,12 @@ echo "volume id: $volume_id"
 kubectl get storagevolume demo -n "$NS" -o jsonpath='status={.status}' && echo
 kubectl get storagevolume demo -n "$NS" -o jsonpath='finalizers={.metadata.finalizers}' && echo
 
-replica_files="$(find "$BASE" -path '*/pools/volumes/*' -type f | sort)"
-echo "$replica_files"
-img_count="$(echo "$replica_files" | grep -c '\.img$' || true)"
-if [ "$img_count" -lt 2 ]; then
-  echo "FAIL: expected 2 replica images, found $img_count"
+replica_lvs="$(lvs --noheadings -o lv_name "$LVM_VG" 2>/dev/null \
+  | awk -v prefix="${LV_PREFIX}-v-" 'index($0, prefix) == 1 { print $1 }' | sort)"
+echo "$replica_lvs"
+lv_count="$(printf '%s\n' "$replica_lvs" | grep -c . || true)"
+if [ "$lv_count" -lt 2 ]; then
+  echo "FAIL: expected 2 replica LVs in VG $LVM_VG, found $lv_count"
   tail -30 "$BASE/controller.log" || true
   exit 1
 fi
@@ -119,6 +133,13 @@ if [ "$deleted" -ne 1 ]; then
   echo "FAIL: StorageVolume object still exists (finalizer not removed?)"
   kubectl get storagevolume demo -n "$NS" -o yaml || true
   tail -30 "$BASE/operator.log" || true
+  exit 1
+fi
+remaining_lvs="$(lvs --noheadings -o lv_name "$LVM_VG" 2>/dev/null \
+  | awk -v prefix="${LV_PREFIX}-v-" 'index($0, prefix) == 1 { print $1 }' | sort)"
+remaining="$(printf '%s\n' "$remaining_lvs" | grep -c . || true)"
+if [ "$remaining" -ne 0 ]; then
+  echo "FAIL: volume deletion left LVs behind: $remaining_lvs"
   exit 1
 fi
 echo "deleted: finalizer removed and volume removed"

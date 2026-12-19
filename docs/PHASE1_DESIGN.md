@@ -1,5 +1,11 @@
 # Phase 1 Design Document: Replicated Block Data Path for kubernetes-storage
 
+> **Later update (Phase 14 LVM migration):** This is the historical Phase 1
+> design proposal. The replicated NBD data path is now enabled by default
+> (`KSP_DATA_PATH=nbd`), while `KSP_DATA_PATH=loop` remains an explicit
+> unreplicated compatibility fallback; references below to loop being the
+> default or NBD being opt-in describe the original proposal.
+
 Status: design proposal for approval. No implementation code is included in this phase.
 
 Repository: `/home/amir/kubernetes-storage`

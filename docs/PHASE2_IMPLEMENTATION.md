@@ -1,5 +1,11 @@
 # Phase 2 implementation report (Steps 2.1-2.5)
 
+> **Later update (Phase 14 LVM migration):** `KSP_DATA_PATH=nbd` is now the
+> default (`src/core/config.rs`, `deploy/csi.yaml`) and the explicit
+> `KSP_DATA_PATH=loop` path is the unreplicated compatibility fallback. The
+> statements below about loop being the default describe the Phase 2 state when
+> this report was written.
+
 Status: implemented, formatted and tested on 2026-12-17.
 
 Scope: Step 2.1 replicated NBD data path, Step 2.2 replication correctness,

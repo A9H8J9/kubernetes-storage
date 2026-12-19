@@ -14,7 +14,8 @@ use kubernetes_storage::core::config::{AppConfig, DataPath};
 use kubernetes_storage::core::error::AppError;
 use kubernetes_storage::csi::node::GrpcLeaseValidator;
 use kubernetes_storage::csi::{
-    CsiController, CsiIdentity, CsiNode, LinuxMountBackend, MountBackend, serve_csi_with_shutdown,
+    CsiController, CsiIdentity, CsiNode, LinuxMountBackend, MountBackend,
+    serve_csi_controller_with_shutdown, serve_csi_with_shutdown,
 };
 use kubernetes_storage::engine::{PoolEngine, PoolOptions};
 use kubernetes_storage::nbd::{
@@ -42,7 +43,15 @@ fn main() -> Result<(), DynError> {
         .subcommand(Command::new("discover"))
         .subcommand(config_command("agent"))
         .subcommand(config_command("controller"))
-        .subcommand(config_command("csi").arg(Arg::new("socket").long("socket").value_name("PATH")))
+        .subcommand(
+            config_command("csi")
+                .arg(Arg::new("socket").long("socket").value_name("PATH"))
+                .arg(
+                    Arg::new("controller-only")
+                        .long("controller-only")
+                        .action(ArgAction::SetTrue),
+                ),
+        )
         .subcommand(
             config_command("operator").arg(
                 Arg::new("namespace")
@@ -314,17 +323,15 @@ fn normalize_endpoint(endpoint: &str) -> String {
 fn open_or_create_pool(config: &AppConfig) -> Result<PoolEngine, AppError> {
     let pool_dir = PathBuf::from(&config.pool_root);
     if pool_dir.join("pool.json").exists() {
-        PoolEngine::open(&pool_dir)
+        PoolEngine::open_lvm(&pool_dir)
     } else {
-        PoolEngine::create(
-            &pool_dir,
-            PoolOptions {
-                pool_id: format!("pool-{}", config.node_name),
-                node_name: config.node_name.clone(),
-                capacity_bytes: config.default_pool_size_bytes,
-                extent_size_bytes: 4 * 1024 * 1024,
-            },
-        )
+        let options = PoolOptions {
+            pool_id: format!("pool-{}", config.node_name),
+            node_name: config.node_name.clone(),
+            capacity_bytes: config.default_pool_size_bytes,
+            extent_size_bytes: 4 * 1024 * 1024,
+        };
+        PoolEngine::create_lvm(&pool_dir, options, config.lvm_config())
     }
 }
 
@@ -661,6 +668,26 @@ async fn run_csi(matches: &ArgMatches) -> Result<(), DynError> {
     override_metrics_bind(&mut config, matches);
     kubernetes_storage::observability::init_logging(&config.log_level);
     let metrics = Arc::new(Metrics::new());
+    let socket = matches
+        .get_one::<String>("socket")
+        .cloned()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&config.data_dir).join("csi.sock"));
+    let control: Arc<dyn ControlApi> = Arc::new(GrpcControlClient::new(
+        normalize_endpoint(&config.control_plane_endpoint),
+        config.auth_token.clone(),
+    ));
+    let identity = CsiIdentity::new(true);
+
+    if matches.get_flag("controller-only") {
+        tracing::info!("CSI controller-only mode: no local storage pool is opened");
+        let controller = CsiController::new(control, Arc::clone(&metrics));
+        spawn_metrics(&config.metrics_bind, Arc::clone(&metrics), "csi")?;
+        serve_csi_controller_with_shutdown(&socket, identity, controller, shutdown_signal())
+            .await?;
+        return Ok(());
+    }
+
     let engine = Arc::new(open_or_create_pool(&config)?);
     let agent = Arc::new(AgentService::new(
         &config,
@@ -671,15 +698,18 @@ async fn run_csi(matches: &ArgMatches) -> Result<(), DynError> {
     let backend: Arc<dyn MountBackend> = Arc::new(LinuxMountBackend::new());
     let mut node = CsiNode::new(
         config.node_name.clone(),
-        &config.pool_root,
         Arc::clone(&agent),
         backend,
         Arc::clone(&metrics),
     );
+    if let Some(lvm) = agent.engine().lvm_config() {
+        tracing::info!(vg = %lvm.vg, thin_pool = %lvm.thin_pool, "CSI node stages LVM logical volumes");
+        node = node.with_lvm(lvm.clone());
+    }
 
     let exporter = match config.data_path {
         DataPath::Loop => {
-            tracing::info!("CSI data path: local loop image (unreplicated)");
+            tracing::info!("CSI data path: local LVM device (unreplicated)");
             None
         }
         DataPath::Nbd => {
@@ -728,17 +758,7 @@ async fn run_csi(matches: &ArgMatches) -> Result<(), DynError> {
         }
     };
 
-    let control: Arc<dyn ControlApi> = Arc::new(GrpcControlClient::new(
-        normalize_endpoint(&config.control_plane_endpoint),
-        config.auth_token.clone(),
-    ));
     let controller = CsiController::new(control, Arc::clone(&metrics));
-    let identity = CsiIdentity::new(true);
-    let socket = matches
-        .get_one::<String>("socket")
-        .cloned()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(&config.data_dir).join("csi.sock"));
     spawn_metrics(&config.metrics_bind, Arc::clone(&metrics), "csi")?;
     let result =
         serve_csi_with_shutdown(&socket, identity, controller, node, shutdown_signal()).await;

@@ -24,7 +24,7 @@ use std::io::Write;
 
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,7 @@ use crate::engine::metadata::{
     PoolConfig, PoolMetadata, SnapshotMeta, VolumeMeta, append_record, compact, config_path, crc32,
     journal_path, read_snapshot, replay_journal, sync_dir, write_snapshot,
 };
+use crate::storage::lvm::{LvmConfig, LvmManager, LvmVolumeOps};
 
 /// A versioned write from the current lease holder.
 #[derive(Debug, Clone)]
@@ -221,6 +222,8 @@ pub struct PoolEngine {
     /// Shared for normal I/O, exclusive for online resize. Resize waits for
     /// in-flight writes to finish before it extends the volume.
     resize_lock: std::sync::RwLock<()>,
+    /// Present when the pool storage layer is LVM instead of pool files.
+    lvm: Option<Arc<dyn LvmVolumeOps>>,
 }
 
 impl std::fmt::Debug for PoolEngine {
@@ -234,9 +237,46 @@ impl std::fmt::Debug for PoolEngine {
 }
 
 impl PoolEngine {
-    /// Creates a new pool directory with the given geometry.
+    /// Creates a new pool directory backed by the legacy sparse-file engine.
+    ///
+    /// The `ksp` binary always creates LVM pools through [`Self::create_lvm`];
+    /// this helper is retained for the existing engine test suites. It is not
+    /// selected by any configuration or CLI option.
     pub fn create(pool_dir: impl AsRef<Path>, options: PoolOptions) -> Result<Self, AppError> {
-        let pool_dir = pool_dir.as_ref().to_path_buf();
+        Self::create_inner(pool_dir.as_ref(), options, None, None)
+    }
+
+    /// Creates a new pool on LVM: ensures the volume group and thin pool
+    /// exist, then records the LVM geometry in `<pool_dir>/lvm.json`.
+    pub fn create_lvm(
+        pool_dir: impl AsRef<Path>,
+        options: PoolOptions,
+        lvm_config: LvmConfig,
+    ) -> Result<Self, AppError> {
+        let manager: Arc<dyn LvmVolumeOps> = Arc::new(LvmManager::system(lvm_config.clone())?);
+        manager.ensure_pool()?;
+        Self::create_inner(pool_dir.as_ref(), options, Some(manager), Some(&lvm_config))
+    }
+
+    /// Creates an LVM pool with an injected storage implementation, used by
+    /// tests with [`crate::storage::lvm::FileLvmOps`].
+    pub fn create_lvm_with_ops(
+        pool_dir: impl AsRef<Path>,
+        options: PoolOptions,
+        ops: Arc<dyn LvmVolumeOps>,
+    ) -> Result<Self, AppError> {
+        ops.ensure_pool()?;
+        let config = ops.config().clone();
+        Self::create_inner(pool_dir.as_ref(), options, Some(ops), Some(&config))
+    }
+
+    fn create_inner(
+        pool_dir: &Path,
+        options: PoolOptions,
+        lvm: Option<Arc<dyn LvmVolumeOps>>,
+        lvm_config: Option<&LvmConfig>,
+    ) -> Result<Self, AppError> {
+        let pool_dir = pool_dir.to_path_buf();
         if options.capacity_bytes == 0 {
             return Err(AppError::Engine("pool capacity must be positive".into()));
         }
@@ -281,18 +321,151 @@ impl PoolEngine {
             .open(journal_path(&pool_dir))
             .map_err(|error| AppError::Engine(format!("failed to create journal: {error}")))?;
         sync_dir(&pool_dir)?;
+        if let Some(lvm_config) = lvm_config {
+            let json = serde_json::to_vec_pretty(lvm_config).map_err(|error| {
+                AppError::Engine(format!("cannot serialize LVM config: {error}"))
+            })?;
+            let path = pool_dir.join("lvm.json");
+            fs::write(&path, json)
+                .and_then(|_| File::open(&path)?.sync_all())
+                .map_err(|error| {
+                    AppError::Engine(format!("failed to write LVM config: {error}"))
+                })?;
+            sync_dir(&pool_dir)?;
+        }
 
         Ok(Self {
             pool_dir,
             config,
             inner: Mutex::new(PoolInner::new(metadata, journal)),
             resize_lock: std::sync::RwLock::new(()),
+            lvm,
         })
     }
 
     /// Opens an existing pool and recovers metadata from snapshot + journal.
+    /// If `<pool_dir>/lvm.json` exists the pool uses the LVM storage layer.
+    /// Without `lvm.json` this opens the legacy sparse-file engine used by
+    /// the existing test suites.
     pub fn open(pool_dir: impl AsRef<Path>) -> Result<Self, AppError> {
         let pool_dir = pool_dir.as_ref().to_path_buf();
+        let lvm = match Self::read_lvm_config(&pool_dir)? {
+            Some(config) => {
+                let manager = LvmManager::system(config)?;
+                manager.ensure_pool()?;
+                Some(Arc::new(manager) as Arc<dyn LvmVolumeOps>)
+            }
+            None => None,
+        };
+        Self::open_inner(pool_dir, lvm)
+    }
+
+    /// Opens an existing LVM pool. Fails loudly when the pool was not created
+    /// with LVM metadata, so the `ksp` binary never falls back to the legacy
+    /// sparse-file engine.
+    pub fn open_lvm(pool_dir: impl AsRef<Path>) -> Result<Self, AppError> {
+        let pool_dir = pool_dir.as_ref().to_path_buf();
+        let config = Self::read_lvm_config(&pool_dir)?.ok_or_else(|| {
+            AppError::Configuration(format!(
+                "pool at {} has no lvm.json; legacy non-LVM pools are not supported",
+                pool_dir.display()
+            ))
+        })?;
+        let manager = LvmManager::system(config)?;
+        manager.ensure_pool()?;
+        Self::open_inner(pool_dir, Some(Arc::new(manager) as Arc<dyn LvmVolumeOps>))
+    }
+
+    /// Opens an LVM pool with an injected storage implementation.
+    pub fn open_with_lvm_ops(
+        pool_dir: impl AsRef<Path>,
+        ops: Arc<dyn LvmVolumeOps>,
+    ) -> Result<Self, AppError> {
+        Self::open_inner(pool_dir.as_ref().to_path_buf(), Some(ops))
+    }
+
+    /// Reconciles metadata with the logical volumes that actually exist in
+    /// the volume group after a crash.
+    ///
+    /// - A metadata volume or snapshot whose LV is missing (or smaller than
+    ///   recorded) is a fatal inconsistency; storing data into it would be
+    ///   unsafe, so startup fails loudly for operator inspection.
+    /// - LVs with this pool's managed naming prefix that are not referenced by
+    ///   metadata are leftovers from a crash between `lvcreate`/`lvremove`
+    ///   and the journal record. They are removed only after all expected LVs
+    ///   have been verified.
+    fn reconcile_lvm(lvm: &dyn LvmVolumeOps, metadata: &PoolMetadata) -> Result<(), AppError> {
+        let config = lvm.config();
+        let mut expected = BTreeSet::new();
+        for (volume_id, volume) in &metadata.volumes {
+            let name = config.volume_lv(volume_id)?;
+            expected.insert(name.clone());
+            match lvm.volume_size(&name)? {
+                Some(actual) if actual >= volume.size_bytes => {}
+                Some(actual) => {
+                    return Err(AppError::Storage(format!(
+                        "LVM logical volume {name} is {actual} bytes, smaller than metadata size {} for volume {volume_id}",
+                        volume.size_bytes
+                    )));
+                }
+                None => {
+                    return Err(AppError::Storage(format!(
+                        "volume {volume_id} metadata exists but LVM logical volume {name} is missing"
+                    )));
+                }
+            }
+        }
+        for (snapshot_id, snapshot) in &metadata.snapshots {
+            let name = config.snapshot_lv(snapshot_id)?;
+            expected.insert(name.clone());
+            match lvm.volume_size(&name)? {
+                Some(actual) if actual >= snapshot.size_bytes => {}
+                Some(actual) => {
+                    return Err(AppError::Storage(format!(
+                        "LVM logical volume {name} is {actual} bytes, smaller than metadata size {} for snapshot {snapshot_id}",
+                        snapshot.size_bytes
+                    )));
+                }
+                None => {
+                    return Err(AppError::Storage(format!(
+                        "snapshot {snapshot_id} metadata exists but LVM logical volume {name} is missing"
+                    )));
+                }
+            }
+        }
+
+        let volume_prefix = format!("{}-v-", config.prefix);
+        let snapshot_prefix = format!("{}-s-", config.prefix);
+        for name in lvm.list_volumes()? {
+            if name == config.thin_pool || expected.contains(&name) {
+                continue;
+            }
+            if name.starts_with(&volume_prefix) || name.starts_with(&snapshot_prefix) {
+                lvm.delete_volume(&name)?;
+                tracing::warn!(
+                    lv = %name,
+                    vg = %config.vg,
+                    "removed orphaned LVM logical volume during pool recovery"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn read_lvm_config(pool_dir: &Path) -> Result<Option<LvmConfig>, AppError> {
+        let path = pool_dir.join("lvm.json");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path)
+            .map_err(|error| AppError::Engine(format!("failed to read LVM config: {error}")))?;
+        let config: LvmConfig = serde_json::from_slice(&bytes)
+            .map_err(|error| AppError::Engine(format!("invalid LVM config: {error}")))?;
+        config.validate()?;
+        Ok(Some(config))
+    }
+
+    fn open_inner(pool_dir: PathBuf, lvm: Option<Arc<dyn LvmVolumeOps>>) -> Result<Self, AppError> {
         let config_bytes = fs::read(config_path(&pool_dir)).map_err(|error| {
             AppError::Engine(format!(
                 "failed to read pool config at {}: {error}",
@@ -315,6 +488,10 @@ impl PoolEngine {
         replay_journal(&pool_dir, &mut metadata, &config)?;
         metadata.rebuild_refcounts();
 
+        if let Some(lvm) = &lvm {
+            Self::reconcile_lvm(lvm.as_ref(), &metadata)?;
+        }
+
         fs::create_dir_all(pool_dir.join("volumes")).map_err(|error| {
             AppError::Engine(format!("failed to create volumes directory: {error}"))
         })?;
@@ -323,69 +500,74 @@ impl PoolEngine {
         })?;
 
         // Integrity checks on volume files + cleanup of orphaned files left by
-        // a crash between journal append and file removal / creation.
-        let volumes_dir = pool_dir.join("volumes");
-        let known: std::collections::BTreeSet<String> = metadata
-            .volumes
-            .keys()
-            .map(|id| format!("{id}.img"))
-            .chain(metadata.volumes.keys().map(|id| format!("{id}.crc")))
-            .collect();
-        if let Ok(entries) = fs::read_dir(&volumes_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !known.contains(&name) && entry.path().is_file() {
-                    let _ = fs::remove_file(entry.path());
+        // a crash between journal append and file removal / creation. LVM
+        // pools keep their data in logical volumes, not in these directories.
+        if lvm.is_none() {
+            let volumes_dir = pool_dir.join("volumes");
+            let known: std::collections::BTreeSet<String> = metadata
+                .volumes
+                .keys()
+                .map(|id| format!("{id}.img"))
+                .chain(metadata.volumes.keys().map(|id| format!("{id}.crc")))
+                .collect();
+            if let Ok(entries) = fs::read_dir(&volumes_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !known.contains(&name) && entry.path().is_file() {
+                        let _ = fs::remove_file(entry.path());
+                    }
                 }
             }
-        }
-        // Remove orphaned snapshot files.
-        let snapshots_dir = pool_dir.join("snapshots");
-        let known_snapshots: std::collections::BTreeSet<String> = metadata
-            .snapshots
-            .keys()
-            .flat_map(|id| [format!("{id}.img"), format!("{id}.crc")])
-            .collect();
-        if let Ok(entries) = fs::read_dir(&snapshots_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !known_snapshots.contains(&name) && entry.path().is_file() {
-                    let _ = fs::remove_file(entry.path());
+            // Remove orphaned snapshot files.
+            let snapshots_dir = pool_dir.join("snapshots");
+            let known_snapshots: std::collections::BTreeSet<String> = metadata
+                .snapshots
+                .keys()
+                .flat_map(|id| [format!("{id}.img"), format!("{id}.crc")])
+                .collect();
+            if let Ok(entries) = fs::read_dir(&snapshots_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !known_snapshots.contains(&name) && entry.path().is_file() {
+                        let _ = fs::remove_file(entry.path());
+                    }
                 }
             }
-        }
 
-        for (volume_id, volume) in &metadata.volumes {
-            let data_path = volume_data_path(&pool_dir, volume_id);
-            let crc_path = volume_crc_path(&pool_dir, volume_id);
-            if !data_path.exists() {
-                return Err(AppError::Engine(format!(
-                    "volume {volume_id} metadata exists but data file is missing"
-                )));
-            }
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&data_path)
-                .map_err(|error| {
-                    AppError::Engine(format!("failed to open data file for {volume_id}: {error}"))
-                })?;
-            let current = file
-                .metadata()
-                .map_err(|error| AppError::Engine(format!("metadata error: {error}")))?
-                .len();
-            if current < volume.size_bytes {
-                file.set_len(volume.size_bytes).map_err(|error| {
-                    AppError::Engine(format!("failed to recover volume size: {error}"))
-                })?;
-            }
-            if !crc_path.exists() {
-                let crc = File::create(&crc_path).map_err(|error| {
-                    AppError::Engine(format!("failed to recreate checksum file: {error}"))
-                })?;
-                crc.set_len(volume.size_bytes / BLOCK_SIZE_BYTES as u64 * 4)
+            for (volume_id, volume) in &metadata.volumes {
+                let data_path = volume_data_path(&pool_dir, volume_id);
+                let crc_path = volume_crc_path(&pool_dir, volume_id);
+                if !data_path.exists() {
+                    return Err(AppError::Engine(format!(
+                        "volume {volume_id} metadata exists but data file is missing"
+                    )));
+                }
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&data_path)
                     .map_err(|error| {
-                        AppError::Engine(format!("failed to size checksum file: {error}"))
+                        AppError::Engine(format!(
+                            "failed to open data file for {volume_id}: {error}"
+                        ))
                     })?;
+                let current = file
+                    .metadata()
+                    .map_err(|error| AppError::Engine(format!("metadata error: {error}")))?
+                    .len();
+                if current < volume.size_bytes {
+                    file.set_len(volume.size_bytes).map_err(|error| {
+                        AppError::Engine(format!("failed to recover volume size: {error}"))
+                    })?;
+                }
+                if !crc_path.exists() {
+                    let crc = File::create(&crc_path).map_err(|error| {
+                        AppError::Engine(format!("failed to recreate checksum file: {error}"))
+                    })?;
+                    crc.set_len(volume.size_bytes / BLOCK_SIZE_BYTES as u64 * 4)
+                        .map_err(|error| {
+                            AppError::Engine(format!("failed to size checksum file: {error}"))
+                        })?;
+                }
             }
         }
 
@@ -400,6 +582,7 @@ impl PoolEngine {
             config,
             inner: Mutex::new(PoolInner::new(metadata, journal)),
             resize_lock: std::sync::RwLock::new(()),
+            lvm,
         })
     }
 
@@ -411,12 +594,46 @@ impl PoolEngine {
         &self.config
     }
 
+    pub fn is_lvm(&self) -> bool {
+        self.lvm.is_some()
+    }
+
+    pub fn lvm_config(&self) -> Option<&LvmConfig> {
+        self.lvm.as_ref().map(|ops| ops.config())
+    }
+
+    /// Local data path for a replica: the LVM device node when the pool uses
+    /// LVM, or the sparse image file for the legacy test engine.
+    pub fn replica_path(&self, volume_id: &str) -> PathBuf {
+        if let Some(lvm) = &self.lvm
+            && let Ok(lv) = lvm.config().volume_lv(volume_id)
+        {
+            return lvm.device_path(&lv);
+        }
+        volume_data_path(&self.pool_dir, volume_id)
+    }
+
     pub fn stats(&self) -> Result<PoolStats, AppError> {
         let inner = self.lock()?;
         self.stats_locked(&inner)
     }
 
     fn stats_locked(&self, inner: &PoolInner) -> Result<PoolStats, AppError> {
+        if let Some(lvm) = &self.lvm {
+            let lvm_stats = lvm.pool_stats()?;
+            let extent_size = self.config.extent_size_bytes.max(1);
+            let used_bytes = lvm_stats.used_bytes.min(lvm_stats.capacity_bytes);
+            return Ok(PoolStats {
+                pool_id: self.config.pool_id.clone(),
+                capacity_bytes: lvm_stats.capacity_bytes,
+                used_bytes,
+                free_bytes: lvm_stats.capacity_bytes.saturating_sub(used_bytes),
+                extent_size_bytes: self.config.extent_size_bytes,
+                total_extents: lvm_stats.capacity_bytes / extent_size,
+                used_extents: used_bytes / extent_size,
+                volume_count: inner.metadata.volumes.len(),
+            });
+        }
         let used_extents = inner.metadata.used_extents();
         let used_bytes = used_extents.saturating_mul(self.config.extent_size_bytes);
         Ok(PoolStats {
@@ -494,6 +711,26 @@ impl PoolEngine {
             )));
         }
 
+        if let Some(lvm) = &self.lvm {
+            lvm.create_volume(&lvm.config().volume_lv(volume_id)?, size_bytes)?;
+            let tx = inner.metadata.applied_tx + 1;
+            let record = JournalRecord::CreateVolume {
+                tx,
+                volume_id: volume_id.to_string(),
+                size_bytes,
+                epoch,
+                created_at_ms: crate::core::health::now_ms(),
+            };
+            append_record(&mut inner.journal, &record)?;
+            record.apply(&mut inner.metadata, &self.config);
+            let volume = inner
+                .metadata
+                .volumes
+                .get(volume_id)
+                .ok_or_else(|| AppError::Internal("volume missing after create".into()))?;
+            return Ok(self.volume_info(volume));
+        }
+
         let data_path = volume_data_path(&self.pool_dir, volume_id);
         let crc_path = volume_crc_path(&self.pool_dir, volume_id);
         {
@@ -546,6 +783,19 @@ impl PoolEngine {
             let _ = fs::remove_file(volume_data_path(&self.pool_dir, volume_id));
             let _ = fs::remove_file(volume_crc_path(&self.pool_dir, volume_id));
             return Ok(false);
+        }
+        if let Some(lvm) = &self.lvm {
+            // LVM thin snapshots remain valid after the origin LV is removed,
+            // because the thin pool keeps shared blocks referenced.
+            lvm.delete_volume(&lvm.config().volume_lv(volume_id)?)?;
+            let tx = inner.metadata.applied_tx + 1;
+            let record = JournalRecord::DeleteVolume {
+                tx,
+                volume_id: volume_id.to_string(),
+            };
+            append_record(&mut inner.journal, &record)?;
+            record.apply(&mut inner.metadata, &self.config);
+            return Ok(true);
         }
         // Snapshots of this volume must become self-contained before the
         // volume files are removed.
@@ -610,6 +860,20 @@ impl PoolEngine {
             return Ok(self.volume_info(volume));
         }
 
+        if let Some(lvm) = &self.lvm {
+            lvm.resize_volume(&lvm.config().volume_lv(volume_id)?, new_size_bytes, false)?;
+            let tx = inner.metadata.applied_tx + 1;
+            let record = JournalRecord::ExpandVolume {
+                tx,
+                volume_id: volume_id.to_string(),
+                size_bytes: new_size_bytes,
+                epoch,
+            };
+            append_record(&mut inner.journal, &record)?;
+            record.apply(&mut inner.metadata, &self.config);
+            let volume = &inner.metadata.volumes[volume_id];
+            return Ok(self.volume_info(volume));
+        }
         let tx = inner.metadata.applied_tx + 1;
         let record = JournalRecord::ExpandVolume {
             tx,
@@ -665,6 +929,19 @@ impl PoolEngine {
             .ok_or_else(|| AppError::NotFound(format!("volume {volume_id} not found")))?
             .size_bytes;
         if original_size >= current_size {
+            let volume = &inner.metadata.volumes[volume_id];
+            return Ok(self.volume_info(volume));
+        }
+        if let Some(lvm) = &self.lvm {
+            lvm.resize_volume(&lvm.config().volume_lv(volume_id)?, original_size, true)?;
+            let tx = inner.metadata.applied_tx + 1;
+            let record = JournalRecord::RollbackExpand {
+                tx,
+                volume_id: volume_id.to_string(),
+                size_bytes: original_size,
+            };
+            append_record(&mut inner.journal, &record)?;
+            record.apply(&mut inner.metadata, &self.config);
             let volume = &inner.metadata.volumes[volume_id];
             return Ok(self.volume_info(volume));
         }
@@ -883,6 +1160,27 @@ impl PoolEngine {
             return Err(AppError::InvalidArgument(
                 "offset and length must be 4096-byte aligned".into(),
             ));
+        }
+        if let Some(lvm) = &self.lvm {
+            let volume = inner
+                .metadata
+                .volumes
+                .get(volume_id)
+                .ok_or_else(|| AppError::NotFound(format!("volume {volume_id} not found")))?;
+            let end = offset
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| AppError::InvalidArgument("write range overflow".into()))?;
+            if end > volume.size_bytes {
+                return Err(AppError::InvalidArgument(format!(
+                    "write [{offset}, {end}) exceeds volume size {}",
+                    volume.size_bytes
+                )));
+            }
+            lvm.write(&lvm.config().volume_lv(volume_id)?, offset, data)?;
+            return Ok(WriteStats {
+                bytes_written: data.len() as u64,
+                newly_allocated_extents: 0,
+            });
         }
         let (needed_extents, snapshot_copies, cow_relocations) =
             {
@@ -1239,6 +1537,9 @@ impl PoolEngine {
                 volume.size_bytes
             )));
         }
+        if let Some(lvm) = &self.lvm {
+            return lvm.read(&lvm.config().volume_lv(volume_id)?, offset, length);
+        }
         if let Some(snapshot_id) = &volume.source_snapshot
             && inner.metadata.snapshots.contains_key(snapshot_id)
         {
@@ -1389,6 +1690,28 @@ impl PoolEngine {
                 existing.volume_id
             )));
         }
+        if let Some(lvm) = &self.lvm {
+            lvm.create_snapshot(
+                &lvm.config().snapshot_lv(snapshot_id)?,
+                &lvm.config().volume_lv(volume_id)?,
+            )?;
+            let tx = inner.metadata.applied_tx + 1;
+            let record = JournalRecord::CreateSnapshot {
+                tx,
+                snapshot_id: snapshot_id.to_string(),
+                volume_id: volume_id.to_string(),
+                size_bytes: volume.size_bytes,
+                committed_seq,
+                epoch: volume.epoch,
+                created_at_ms: crate::core::health::now_ms(),
+                committed,
+                extents: Vec::new(),
+            };
+            append_record(&mut inner.journal, &record)?;
+            record.apply(&mut inner.metadata, &self.config);
+            let snapshot = &inner.metadata.snapshots[snapshot_id];
+            return Ok(self.snapshot_info(snapshot));
+        }
         fs::create_dir_all(self.pool_dir.join("snapshots")).map_err(|error| {
             AppError::Engine(format!("failed to create snapshots directory: {error}"))
         })?;
@@ -1465,6 +1788,17 @@ impl PoolEngine {
             let _ = fs::remove_file(snapshot_crc_path(&self.pool_dir, snapshot_id));
             return Ok(false);
         };
+        if let Some(lvm) = &self.lvm {
+            lvm.delete_snapshot(&lvm.config().snapshot_lv(snapshot_id)?)?;
+            let tx = inner.metadata.applied_tx + 1;
+            let record = JournalRecord::DeleteSnapshot {
+                tx,
+                snapshot_id: snapshot_id.to_string(),
+            };
+            append_record(&mut inner.journal, &record)?;
+            record.apply(&mut inner.metadata, &self.config);
+            return Ok(true);
+        }
         let clone_ids: Vec<String> = inner
             .metadata
             .volumes
@@ -1549,6 +1883,26 @@ impl PoolEngine {
                 "volume {volume_id} already exists"
             )));
         }
+        if let Some(lvm) = &self.lvm {
+            lvm.create_clone(
+                &lvm.config().volume_lv(volume_id)?,
+                &lvm.config().snapshot_lv(snapshot_id)?,
+            )?;
+            let tx = inner.metadata.applied_tx + 1;
+            let record = JournalRecord::CreateClone {
+                tx,
+                volume_id: volume_id.to_string(),
+                source_snapshot: snapshot_id.to_string(),
+                size_bytes: snapshot.size_bytes,
+                epoch,
+                created_at_ms: crate::core::health::now_ms(),
+                extents: Vec::new(),
+            };
+            append_record(&mut inner.journal, &record)?;
+            record.apply(&mut inner.metadata, &self.config);
+            let volume = &inner.metadata.volumes[volume_id];
+            return Ok(self.volume_info(volume));
+        }
         let data_path = volume_data_path(&self.pool_dir, volume_id);
         let crc_path = volume_crc_path(&self.pool_dir, volume_id);
         let data = File::create(&data_path)
@@ -1615,6 +1969,9 @@ impl PoolEngine {
                 "snapshot read [{offset}, {end}) exceeds size {}",
                 snapshot.size_bytes
             )));
+        }
+        if let Some(lvm) = &self.lvm {
+            return lvm.read(&lvm.config().snapshot_lv(snapshot_id)?, offset, length);
         }
         self.read_snapshot_effective_range_locked(&inner, snapshot_id, offset, length)
     }
@@ -1891,6 +2248,10 @@ impl PoolEngine {
     /// Compares stored reference counts with the counts derived from volume
     /// and snapshot extent maps. Reports anomalies without mutating metadata.
     pub fn scrub_refcounts(&self) -> Result<RefcountScrubReport, AppError> {
+        if self.lvm.is_some() {
+            // The LVM thin pool owns block reference counts.
+            return Ok(RefcountScrubReport::default());
+        }
         let inner = self.lock()?;
         let mut expected: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
         for volume in inner.metadata.volumes.values() {
@@ -1946,6 +2307,9 @@ impl PoolEngine {
             .volumes
             .get(volume_id)
             .ok_or_else(|| AppError::NotFound(format!("volume {volume_id} not found")))?;
+        if self.lvm.is_some() {
+            return Ok(ScrubReport::default());
+        }
         let blocks = volume.size_bytes / BLOCK_SIZE_BYTES as u64;
         let data = File::open(volume_data_path(&self.pool_dir, volume_id))
             .map_err(|error| AppError::Engine(format!("failed to open volume data: {error}")))?;
@@ -1985,6 +2349,19 @@ impl PoolEngine {
             .volumes
             .get(volume_id)
             .ok_or_else(|| AppError::NotFound(format!("volume {volume_id} not found")))?;
+        if let Some(lvm) = &self.lvm {
+            let name = lvm.config().volume_lv(volume_id)?;
+            let mut hasher = crc32fast::Hasher::new();
+            let chunk = 64 * 1024u64;
+            let mut offset = 0u64;
+            while offset < volume.size_bytes {
+                let length = ((volume.size_bytes - offset).min(chunk)) as usize;
+                let data = lvm.read(&name, offset, length)?;
+                hasher.update(&data);
+                offset += length as u64;
+            }
+            return Ok(hasher.finalize());
+        }
         let data = File::open(volume_data_path(&self.pool_dir, volume_id))
             .map_err(|error| AppError::Engine(format!("failed to open volume data: {error}")))?;
         let mut hasher = crc32fast::Hasher::new();

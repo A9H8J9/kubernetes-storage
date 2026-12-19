@@ -5,3 +5,4 @@
 
 pub mod discovery;
 pub mod filesystem;
+pub mod lvm;

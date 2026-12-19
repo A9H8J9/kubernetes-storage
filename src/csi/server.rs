@@ -28,18 +28,9 @@ pub async fn serve_csi(
     .await
 }
 
-/// Serves CSI until `shutdown` resolves. Used by the node plugin to stop
-/// accepting calls and then let the exporter drain in-flight NBD requests.
-pub async fn serve_csi_with_shutdown<F>(
+fn prepare_socket(
     socket_path: &Path,
-    identity: CsiIdentity,
-    controller: CsiController,
-    node: CsiNode,
-    shutdown: F,
-) -> Result<(), AppError>
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
+) -> Result<tokio_stream::wrappers::UnixListenerStream, AppError> {
     if socket_path.exists() {
         std::fs::remove_file(socket_path).map_err(|error| {
             AppError::Configuration(format!(
@@ -62,7 +53,43 @@ where
             socket_path.display()
         ))
     })?;
-    let stream = tokio_stream::wrappers::UnixListenerStream::new(listener);
+    Ok(tokio_stream::wrappers::UnixListenerStream::new(listener))
+}
+
+/// Serves only the CSI identity and controller services. Used by the
+/// controller deployment, which must not open or mount a local storage pool.
+pub async fn serve_csi_controller_with_shutdown<F>(
+    socket_path: &Path,
+    identity: CsiIdentity,
+    controller: CsiController,
+    shutdown: F,
+) -> Result<(), AppError>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let stream = prepare_socket(socket_path)?;
+    tracing::info!(socket = %socket_path.display(), "CSI controller server listening");
+    tonic::transport::Server::builder()
+        .add_service(IdentityServer::new(identity))
+        .add_service(ControllerServer::new(controller))
+        .serve_with_incoming_shutdown(stream, shutdown)
+        .await
+        .map_err(|error| AppError::Internal(format!("CSI server failed: {error}")))
+}
+
+/// Serves CSI until `shutdown` resolves. Used by the node plugin to stop
+/// accepting calls and then let the exporter drain in-flight NBD requests.
+pub async fn serve_csi_with_shutdown<F>(
+    socket_path: &Path,
+    identity: CsiIdentity,
+    controller: CsiController,
+    node: CsiNode,
+    shutdown: F,
+) -> Result<(), AppError>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let stream = prepare_socket(socket_path)?;
     tracing::info!(socket = %socket_path.display(), "CSI server listening");
     tonic::transport::Server::builder()
         .add_service(IdentityServer::new(identity))

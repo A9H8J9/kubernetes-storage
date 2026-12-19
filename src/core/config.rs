@@ -6,14 +6,15 @@ use crate::core::error::AppError;
 
 /// Selects how pod block I/O reaches storage.
 ///
-/// `Loop` is the historical local-image path and remains the default. `Nbd`
-/// exports a replicated volume through a userspace NBD server and attaches it
-/// as `/dev/nbdN`; it is opt-in until kernel validation has passed.
+/// `Nbd` (the default) exports a volume through the userspace NBD server so
+/// pod I/O is routed through the control plane's replicated agents. `Loop`
+/// is the local-device compatibility path and can be selected explicitly for
+/// development hosts without kernel NBD support; it is not replicated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DataPath {
-    #[default]
     Loop,
+    #[default]
     Nbd,
 }
 
@@ -60,6 +61,21 @@ pub struct AppConfig {
     /// Default capacity of the local pool created on startup.
     #[serde(default = "default_pool_size")]
     pub default_pool_size_bytes: u64,
+    /// LVM volume group that holds the thin pool.
+    #[serde(default = "default_lvm_vg")]
+    pub lvm_vg: String,
+    /// Thin pool logical volume inside the volume group.
+    #[serde(default = "default_lvm_thin_pool")]
+    pub lvm_thin_pool: String,
+    /// Prefix for volume and snapshot logical volume names.
+    #[serde(default = "default_lvm_lv_prefix")]
+    pub lvm_lv_prefix: String,
+    /// Block devices used to create the volume group on first start.
+    #[serde(default)]
+    pub lvm_devices: Vec<String>,
+    /// Thin pool size in bytes; zero uses all free extents in the VG.
+    #[serde(default)]
+    pub lvm_thin_pool_size_bytes: u64,
     /// Heartbeat period.
     #[serde(default = "default_heartbeat_ms")]
     pub heartbeat_interval_ms: u64,
@@ -69,7 +85,8 @@ pub struct AppConfig {
     /// Optional shared secret that protects internal gRPC calls.
     #[serde(default)]
     pub auth_token: Option<String>,
-    /// Enable loop-device based CSI node mounting (requires root).
+    /// Allow privileged mount/stage operations in the CSI node plugin
+    /// (requires root). Kept under the historical `enable_loop_mounts` name.
     #[serde(default)]
     pub enable_loop_mounts: bool,
     /// Failure-domain identity reported to the control plane.
@@ -84,7 +101,7 @@ pub struct AppConfig {
     pub lease_ttl_ms: u64,
     #[serde(default = "default_lease_renew_interval_ms")]
     pub lease_renew_interval_ms: u64,
-    /// Pod data path selection. `loop` is the compatibility default.
+    /// Pod data path selection. `nbd` (replicated) is the default.
     #[serde(default)]
     pub data_path: DataPath,
     /// Timeout for a quorum write/read/flush in the NBD data path.
@@ -164,6 +181,15 @@ fn default_pool_root() -> String {
 fn default_pool_size() -> u64 {
     8 * 1024 * 1024 * 1024
 }
+fn default_lvm_vg() -> String {
+    "ksp".to_string()
+}
+fn default_lvm_thin_pool() -> String {
+    "thin".to_string()
+}
+fn default_lvm_lv_prefix() -> String {
+    "ksp".to_string()
+}
 fn default_heartbeat_ms() -> u64 {
     2000
 }
@@ -234,6 +260,11 @@ impl Default for AppConfig {
             metrics_bind: default_metrics_addr(),
             pool_root: default_pool_root(),
             default_pool_size_bytes: default_pool_size(),
+            lvm_vg: default_lvm_vg(),
+            lvm_thin_pool: default_lvm_thin_pool(),
+            lvm_lv_prefix: default_lvm_lv_prefix(),
+            lvm_devices: Vec::new(),
+            lvm_thin_pool_size_bytes: 0,
             heartbeat_interval_ms: default_heartbeat_ms(),
             node_timeout_ms: default_node_timeout_ms(),
             auth_token: None,
@@ -243,7 +274,7 @@ impl Default for AppConfig {
             node_availability_zone: String::new(),
             lease_ttl_ms: default_lease_ttl_ms(),
             lease_renew_interval_ms: default_lease_renew_interval_ms(),
-            data_path: DataPath::Loop,
+            data_path: DataPath::Nbd,
             quorum_timeout_ms: default_quorum_timeout_ms(),
             nbd_route_cache_ttl_ms: default_nbd_route_cache_ttl_ms(),
             nbd_route_fetch_timeout_ms: default_nbd_route_fetch_timeout_ms(),
@@ -297,6 +328,26 @@ impl AppConfig {
         }
         if let Ok(root) = std::env::var("KSP_POOL_ROOT") {
             config.pool_root = root;
+        }
+        if let Ok(value) = std::env::var("KSP_LVM_VG") {
+            config.lvm_vg = value;
+        }
+        if let Ok(value) = std::env::var("KSP_LVM_THIN_POOL") {
+            config.lvm_thin_pool = value;
+        }
+        if let Ok(value) = std::env::var("KSP_LVM_LV_PREFIX") {
+            config.lvm_lv_prefix = value;
+        }
+        if let Ok(value) = std::env::var("KSP_LVM_DEVICES") {
+            config.lvm_devices = value
+                .split(',')
+                .map(str::trim)
+                .filter(|device| !device.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(value) = env_u64("KSP_LVM_THIN_POOL_SIZE_BYTES")? {
+            config.lvm_thin_pool_size_bytes = value;
         }
         if let Ok(dir) = std::env::var("KSP_DATA_DIR") {
             config.data_dir = dir;
@@ -406,6 +457,9 @@ impl AppConfig {
                 "heartbeat interval and node timeout must be positive".into(),
             ));
         }
+        config.lvm_config().validate().map_err(|error| {
+            AppError::Configuration(format!("invalid LVM configuration: {error}"))
+        })?;
         if config.quorum_timeout_ms == 0
             || config.nbd_route_cache_ttl_ms == 0
             || config.nbd_route_fetch_timeout_ms == 0
@@ -466,6 +520,17 @@ impl AppConfig {
             ));
         }
         Ok(config)
+    }
+
+    /// LVM geometry for the node agent pool.
+    pub fn lvm_config(&self) -> crate::storage::lvm::LvmConfig {
+        crate::storage::lvm::LvmConfig {
+            vg: self.lvm_vg.clone(),
+            thin_pool: self.lvm_thin_pool.clone(),
+            prefix: self.lvm_lv_prefix.clone(),
+            devices: self.lvm_devices.clone(),
+            thin_pool_size_bytes: self.lvm_thin_pool_size_bytes,
+        }
     }
 
     pub fn quorum_timeout(&self) -> Duration {
@@ -555,7 +620,7 @@ mod tests {
     #[test]
     fn nbd_defaults_are_conservative() {
         let config = AppConfig::default();
-        assert_eq!(config.data_path, DataPath::Loop);
+        assert_eq!(config.data_path, DataPath::Nbd);
         assert_eq!(config.quorum_timeout_ms, 30_000);
         assert_eq!(config.nbd_route_cache_ttl_ms, 5_000);
         assert_eq!(config.nbd_route_fetch_timeout_ms, 5_000);
@@ -591,7 +656,7 @@ mod tests {
             object.remove(field);
         }
         let loaded: AppConfig = serde_json::from_value(value).unwrap();
-        assert_eq!(loaded.data_path, DataPath::Loop);
+        assert_eq!(loaded.data_path, DataPath::Nbd);
         assert_eq!(loaded.quorum_timeout_ms, 30_000);
         assert_eq!(loaded.nbd_max_request_bytes, 4 * 1024 * 1024);
     }

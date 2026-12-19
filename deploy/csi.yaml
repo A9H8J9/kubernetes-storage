@@ -47,7 +47,8 @@ spec:
           image: kubernetes-storage:dev
           imagePullPolicy: IfNotPresent
           args: ["csi", "--socket", "/csi/csi.sock"]
-          # Loop devices, mkfs, mount and resize2fs need root and host access.
+          # LVM device nodes under /dev, mkfs, mount and resize2fs need root
+          # and host access.
           securityContext:
             privileged: true
           env:
@@ -59,6 +60,18 @@ spec:
               value: /var/lib/ksp/pools
             - name: KSP_DATA_DIR
               value: /var/lib/ksp
+            - name: KSP_LVM_VG
+              value: ksp
+            - name: KSP_LVM_THIN_POOL
+              value: thin
+            - name: KSP_LVM_LV_PREFIX
+              value: ksp
+            # Optional: comma-separated host devices used to create the VG on
+            # first start when it does not exist yet, e.g. /dev/sdb,/dev/sdc.
+            # - name: KSP_LVM_DEVICES
+            #   value: /dev/sdb
+            - name: KSP_DATA_PATH
+              value: nbd
             - name: KSP_CONTROL_PLANE_ENDPOINT
               valueFrom:
                 configMapKeyRef:
@@ -70,7 +83,8 @@ spec:
                   name: ksp-auth
                   key: token
                   optional: true
-            # Explicitly opt in to loop-device mount operations.
+            # Allow CSI node mount operations (also required for LVM LV
+            # staging/formatting).
             - name: KSP_ENABLE_LOOP_MOUNTS
               value: "true"
           volumeMounts:
@@ -83,6 +97,8 @@ spec:
               mountPath: /var/lib/ksp
             - name: dev
               mountPath: /dev
+            - name: lvm-run
+              mountPath: /run/lvm
       volumes:
         - name: csi-socket
           hostPath:
@@ -97,6 +113,10 @@ spec:
         - name: dev
           hostPath:
             path: /dev
+        - name: lvm-run
+          hostPath:
+            path: /run/lvm
+            type: DirectoryOrCreate
 ---
 # Minimal CSI controller plugin Deployment. It exposes the controller service on
 # a hostPath socket and requires the CSI external-provisioner sidecar for
@@ -126,14 +146,12 @@ spec:
         - name: csi
           image: kubernetes-storage:dev
           imagePullPolicy: IfNotPresent
-          args: ["csi", "--socket", "/csi/csi.sock"]
+          # Controller-only mode serves identity/controller RPCs and does not
+          # open a local LVM pool or start a node plugin.
+          args: ["csi", "--socket", "/csi/csi.sock", "--controller-only"]
           env:
             - name: KSP_NODE_NAME
               value: ksp-csi-controller
-            - name: KSP_DATA_DIR
-              value: /var/lib/ksp
-            - name: KSP_POOL_ROOT
-              value: /var/lib/ksp/pools
             - name: KSP_CONTROL_PLANE_ENDPOINT
               valueFrom:
                 configMapKeyRef:
@@ -145,19 +163,15 @@ spec:
                   name: ksp-auth
                   key: token
                   optional: true
+            - name: KSP_METRICS_BIND
+              value: 0.0.0.0:9100
           volumeMounts:
             - name: csi-socket
               mountPath: /csi
-            - name: pools
-              mountPath: /var/lib/ksp
       volumes:
         - name: csi-socket
           hostPath:
             path: /var/lib/kubelet/plugins/storage.ksp.io
-            type: DirectoryOrCreate
-        - name: pools
-          hostPath:
-            path: /var/lib/ksp
             type: DirectoryOrCreate
 ---
 apiVersion: apps/v1

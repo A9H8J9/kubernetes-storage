@@ -12,7 +12,7 @@ Rust. It has a single crate with a library (`src/lib.rs`) and one binary
 | - node registry     |                            | - local pool engine  |
 | - placement         |                            | - inventory          |
 | - replication       |                            | - block I/O          |
-| - state file        |                            | - loop/mount policy  |
+| - state file        |                            | - mount/LVM policy   |
 +----------+----------+                            +----------------------+
            ^
            | gRPC (ksp.v1) + CSI over Unix socket
@@ -20,17 +20,28 @@ Rust. It has a single crate with a library (`src/lib.rs`) and one binary
 | ksp-csi             |        | ksp-operator              |
 | - Identity          |        | - StorageVolume mirror    |
 | - Controller        |        | - finalizers / owner refs |
-| - Node (loop/mount) |        | - status mirror           |
+| - Node (NBD/LVM/loop) |     | - status mirror           |
 +---------------------+        +---------------------------+
 ```
 
 - **Agent** (`src/agent`): runs on each storage node. Serves `ksp.v1.NodeAgent`
-  and owns one local pool directory. All privileged operations go through
-  `Authorizer`.
-- **Engine** (`src/engine`): local storage engine. Pools have sparse volume
-  image files, thin 4 MiB extents, 4096-byte block CRC32 sidecars, and a
-  crash-safe metadata snapshot plus journal. Supports copy-on-write snapshots,
-  lazy clones, reference-count scrub diagnostics and online expansion.
+  and owns one local pool. All privileged operations go through `Authorizer`.
+- **LVM storage layer** (`src/storage/lvm.rs`): production storage backend.
+  A pool is an LVM volume group and thin pool. Volumes are thin logical
+  volumes (`<prefix>-v-<id>`), snapshots and writable clones are thin
+  snapshots (`<prefix>-s-<id>`), expansion is `lvextend`/`lvreduce` and delete
+  is `lvremove`. Commands run directly with fixed arguments (no shell). Block
+  I/O uses `pread`/`pwrite` with fsync on `/dev/<vg>/<lv>`. `FileLvmOps`
+  implements the same contract with files for tests. On pool open, expected
+  volume/snapshot LVs are verified and unreferenced managed-prefix LVs left by
+  a crash are removed.
+- **Engine** (`src/engine`): pool engine over the LVM storage layer. Volumes,
+  snapshots, clones, resize, stats and block I/O go to the LVM manager while
+  fencing epochs, leases, sequence numbers and snapshot records stay in the
+  crash-safe metadata snapshot + journal (`meta.snap`, `meta.log`), and
+  `lvm.json` stores the LVM geometry. The legacy sparse-image engine remains
+  only as an internal test helper (`PoolEngine::create` plus `FileLvmOps`);
+  the `ksp` binary creates and opens LVM pools only.
 - **Control plane** (`src/controlplane`): registers nodes, schedules replicas,
   creates/expands/deletes volumes, fences replicas, and rebuilds lost replicas.
   It also coordinates replicated snapshots, clones, online resize and group
@@ -50,9 +61,14 @@ Rust. It has a single crate with a library (`src/lib.rs`) and one binary
   replicas and aborts if the fence quorum fails.
 - **CSI** (`src/csi`): implements CSI v1.9 Identity, Controller and Node
   services. The controller supports snapshot lifecycle and snapshot-sourced
-  clone creation when snapshots are enabled, plus online volume expansion. The
-  node service stages a local volume image with a loop device and filesystem,
-  bind-mounts it into a pod target, reports usage, and grows the filesystem.
+  clone creation when snapshots are enabled, plus online volume expansion. By
+  default (`KSP_DATA_PATH=nbd`) the node service exports the replicated volume
+  as `/dev/nbdN`, formats only a blank device, mounts and bind-mounts it into a
+  pod target, reports usage, and grows the filesystem after `lvextend`. With
+  `KSP_DATA_PATH=loop` it stages the local LVM logical volume device
+  (`/dev/<vg>/<lv>`) directly and formats only a blank device.
+  `--controller-only` serves only Identity/Controller without opening a pool
+  or node device.
 - **Operator** (`src/operator`): reconciles seven CRDs (`StorageCluster`,
   `StorageNode`, `StoragePool`, `StorageVolume`, `VolumeSnapshot`,
   `VolumeGroupSnapshot`, `AutopilotRule`), mirrors control plane status into
@@ -77,26 +93,62 @@ Rust. It has a single crate with a library (`src/lib.rs`) and one binary
   control plane over the existing gRPC API using `clap`, `colored` and
   `tabled`.
 
+## LVM storage layer
+
+The local storage layer is always LVM; there is no runtime non-LVM backend or
+`storage_backend` switch. Configuration is read from `AppConfig` (`KSP_LVM_VG`,
+`KSP_LVM_THIN_POOL`, `KSP_LVM_LV_PREFIX`, `KSP_LVM_DEVICES`,
+`KSP_LVM_THIN_POOL_SIZE_BYTES`). `PoolEngine::open_lvm` rejects a pool
+directory without `lvm.json`.
+
+- **Pool setup:** on first start the agent verifies the configured volume group
+  with `vgs`. If it does not exist and `lvm_devices` are set, it runs
+  `pvcreate` on each `/dev` device and `vgcreate`. If the thin pool LV is
+  missing it runs `lvcreate --type thin-pool --name <pool> --extents 100%FREE
+  <vg>` (or `--size <bytes>b` when configured). The geometry is recorded in
+  `<pool>/lvm.json`.
+- **Volume:** `lvcreate --type thin --virtualsize <bytes>b --thinpool <pool>
+  --name <prefix>-v-<id> <vg>`, device `/dev/<vg>/<prefix>-v-<id>`.
+- **Snapshot / clone:** `lvcreate --snapshot --setactivationskip n --name
+  <prefix>-s-<id> <vg>/<prefix>-v-<id>` and `lvcreate --snapshot
+  --setactivationskip n --name <prefix>-v-<clone> <vg>/<prefix>-s-<id>`. Thin
+  snapshots are writable and reference shared thin-pool blocks, so deleting
+  the origin or snapshot does not affect clones.
+- **Resize / delete:** `lvextend --size <bytes>b`; shrink deactivates with
+  `lvchange --activate n`, runs `lvreduce --force --size <bytes>b` and
+  reactivates; delete is `lvremove --force`.
+- **Recovery:** on pool open, `lvs` verifies every expected volume and snapshot
+  LV (missing or undersized LVs fail startup loudly). Unreferenced LVs with the
+  pool's managed `<prefix>-v-` / `<prefix>-s-` prefix are removed as crash
+  leftovers after verification.
+- **Stats:** `lvs --noheadings --nosuffix --units b -o lv_size,data_percent`
+  on the thin pool provides capacity and used bytes.
+- **Authorization:** the agent only accepts `/dev/<vg>/<lv>` targets in the
+  configured VG; raw disks and other devices are rejected. The CSI node plugin
+  also validates device paths before mounting or growing a filesystem.
+
 ## Storage engine on-disk format
 
 A pool directory contains:
 
 - `pool.json`: pool id, node name, capacity, extent size.
+- `lvm.json`: LVM volume group, thin pool, LV prefix, optional devices and
+  thin-pool size.
 - `meta.snap`: snapshot with magic `KSPS`, format version, CRC32.
 - `meta.log`: append journal with magic `KJRN` and CRC32-framed JSON records.
-- `volumes/<volume_id>.img`: sparse volume data file.
-- `volumes/<volume_id>.img.crc`: one 32-bit CRC per 4096-byte block. Zero means
-  the block was never written and reads as zeros.
 
-Write order: check capacity, write data and CRC sidecar and fsync both, then
-append the allocation record to the journal and fsync. A crash after the data
-fsync but before the journal record leaves an unwritten extent that is safe to
-reuse. On open, the engine replays valid journal records after the snapshot,
-truncates a torn tail, and removes orphan volume files.
+Volume bytes live in LVM thin logical volumes (`/dev/<vg>/<prefix>-v-<id>`),
+never in KSP metadata files. Metadata records are appended to `meta.log` with
+CRC framing and fsynced before acknowledging state changes. On open, the
+engine replays valid journal records after the snapshot, truncates a torn
+tail, and `reconcile_lvm` verifies expected LVM volumes and snapshots against
+`lvs` before accepting traffic.
 
-I/O must be 4096-byte aligned. Reads of unwritten blocks return zeros. Reads
-with a non-zero CRC mismatch return a checksum error and increment
-`ksp_engine_checksum_errors_total`.
+The legacy sparse-image engine remains only as a test helper. It stores
+`volumes/<volume_id>.img` plus a `.crc` sidecar (one 32-bit CRC per 4096-byte
+block), uses the same metadata journal, and performs copy-on-write snapshots
+and reference-count scrub in tests. It is not selected by the `ksp` binary or
+by configuration.
 
 ## Replication model
 
@@ -130,30 +182,33 @@ with a non-zero CRC mismatch return a checksum error and increment
    modify-volume returns `UNIMPLEMENTED`.
 2. Controller `ControllerPublishVolume` attaches to a node that has a healthy
    local replica.
-3. Node `NodeStageVolume` authorizes the mount operation, finds the local
-   volume image, attaches a free loop device, formats only when the image is
-   completely blank, and mounts it. With `KSP_DATA_PATH=nbd`, the node plugin
-   validates that this node holds an unexpired attachment lease for the
-   volume, exports a replicated NBD device, attaches `/dev/nbdN`, formats only
-   a blank device and mounts the device. Missing, expired or other-owner
-   leases are rejected before export.
+3. Node `NodeStageVolume` authorizes the mount operation. With the default
+   `KSP_DATA_PATH=nbd`, the node plugin validates that this node holds an
+   unexpired attachment lease for the volume, exports a replicated NBD device,
+   attaches `/dev/nbdN`, formats only a blank device and mounts it. Missing,
+   expired or other-owner leases are rejected before export. With
+   `KSP_DATA_PATH=loop`, the node plugin stages the validated local LVM LV
+   device `/dev/<vg>/<prefix>-v-<id>` (formatting only when blank); it is not
+   replicated for pod I/O.
 4. Node `NodePublishVolume` bind-mounts the staged directory to the target.
    A volume can be published to only one pod target at a time on a node.
 5. Node `NodeExpandVolume` runs `resize2fs` or `xfs_growfs` with fixed
-   arguments. Online expansion of an NBD-exported volume is rejected in
+   arguments after the control plane has extended the replica LV with
+   `lvextend`. Online expansion of an NBD-exported volume is rejected in
    Step 2.1; it also grows the filesystem after control-plane/CSI expansion.
 6. Snapshot `CreateSnapshot`, `DeleteSnapshot` and `ListSnapshots` RPCs are
    handled by the controller when snapshots are enabled, otherwise they return
    `UNIMPLEMENTED`. `ControllerGetCapabilities` advertises snapshot RPCs only
    when the control plane reports snapshots available.
 
-**Data path selection:** `KSP_DATA_PATH=loop` is the default. The loop path
-goes directly to the local image file and is not replicated. `KSP_DATA_PATH=nbd`
-opts into the replicated NBD exporter described in
-`docs/PHASE2_IMPLEMENTATION.md`: the NBD server resolves volume routes from the
-control plane (cached), sends writes through the replication coordinator, and
-uses a quorum timeout with EIO on failure. The control plane is not in the
-per-I/O path.
+**Data path selection:** `KSP_DATA_PATH=nbd` is the default. It selects the
+replicated NBD exporter described in `docs/PHASE2_IMPLEMENTATION.md`: the NBD
+server resolves volume routes from the control plane (cached), sends writes
+through the replication coordinator, and uses a quorum timeout with EIO on
+failure. `KSP_DATA_PATH=loop` explicitly selects the local LVM device path,
+which is not replicated and is intended for development hosts without kernel
+NBD support. The control plane is not in the per-I/O path for the loop
+compatibility path.
 
 Phase 2 NBD path: writes use per-write sequence numbers and leases, reads use
 committed-sequence quorum reads, and CSI stage validates the attachment lease.
@@ -222,9 +277,12 @@ and test coverage.
 ## Security and safety
 
 - Discovery is read-only and never changes devices.
-- The agent never accepts `/dev/*` or paths outside its pool root.
+- The agent limits targets to its pool root or validated `/dev/<vg>/<lv>`
+  logical volume devices in the configured LVM VG; raw disks and partitions
+  are rejected.
 - Mount operations require `enable_loop_mounts` (`KSP_ENABLE_LOOP_MOUNTS=true`).
-- Unknown non-empty volume images are never formatted.
+- Unknown non-zero volume data on an LVM device or exported device is never
+  formatted.
 - Commands use fixed arguments, never a shell.
 - Optional shared token in gRPC metadata (`x-ksp-token`), configured with
   `KSP_AUTH_TOKEN`, protects agent and control plane calls.
@@ -233,10 +291,11 @@ and test coverage.
 ## Known limitations
 
 - Single active control plane; no HA metadata consensus.
-- By default pod-level volume I/O is local and not replicated. The opt-in
-  `KSP_DATA_PATH=nbd` path routes pod I/O through the replication coordinator
-  with leases, sequence numbers and committed-sequence quorum reads, but it
-  has not passed privileged kernel or Kind validation.
+- The default `KSP_DATA_PATH=nbd` path routes pod I/O through the replication
+  coordinator with leases, sequence numbers and committed-sequence quorum
+  reads, but has not passed privileged kernel or Kind validation. The explicit
+  `KSP_DATA_PATH=loop` compatibility path writes directly to the local LV and
+  is not replicated.
 - Lease expiry uses wall-clock time on the control plane; clock skew between
   nodes is not compensated.
 - Degraded singleton rebuilds (fewer healthy replicas than quorum) still copy
@@ -268,6 +327,6 @@ and test coverage.
 - Real block-device discovery is implemented but destructive device use is
   intentionally not automated.
 - Kind validation covers CRDs, operator reconciliation and the control-plane
-  volume path with local processes. CSI pods, sidecars and loop mounts were
-  not validated in Kind; use unit/integration tests and a privileged host for
-  those.
+  volume path with local processes. CSI pods, sidecars, LVM host mounts and
+  NBD devices were not validated in Kind; use unit/integration tests and a
+  privileged host for those.

@@ -9,19 +9,47 @@ not claim production readiness.
 | --- | --- | --- |
 | Core domain/config/errors | Implemented | Unit tests; snapshot config fields and env overrides |
 | Sysfs discovery | Implemented | Fixture tests, read-only |
-| Local engine | Implemented | Sparse images, CRC, journal, crash recovery, CoW snapshots, clones, refcount scrub, online expand |
+| LVM storage layer | Implemented | `src/storage/lvm.rs`: VG/thin pool setup, thin volumes, thin snapshots/clones, `lvextend`/`lvreduce`, `lvremove`, `lvs` stats, fixed-argument commands, path/name validation; command-recording unit tests and `FileLvmOps` integration tests (`tests/lvm_tests.rs`) |
+| Local engine | Implemented | LVM-only runtime: the agent opens or creates LVM pools (`PoolEngine::open_lvm` rejects a non-LVM pool directory). The sparse-image engine remains only as an internal test helper for the existing suites with CRC, journal, CoW snapshots, clones, refcount scrub and online expand |
 | Node agent | Implemented | Unit tests, gRPC service; snapshot/clone/expand replica handlers |
 | Control plane | Implemented | Persistence, failure-domain placement, leases, reconcile/rebuild fencing, snapshot/clone/group/resize replication |
 | Replication coordinator | Implemented | Versioned quorum writes, committed-sequence quorum reads, leases, fencing, sync tests, prepare/commit/delete/read snapshot |
 | CSI Identity | Implemented | Unit tests |
 | CSI Controller | Implemented | Unit tests; snapshots/clones/expand implemented (snapshots opt-in); modify/raw block unimplemented |
-| CSI Node | Implemented | Unit tests with fake backend; loop backend, opt-in NBD exported-device path, attachment lease validation, online FS growth |
-| NBD data path | Implemented, opt-in | Protocol, server, route cache, quorum timeout, lease-aware sequences/quorum reads, device lifecycle; no kernel validation |
+| CSI Node | Implemented | Unit tests with fake backend; LVM LV device staging (`/dev/<vg>/<lv>`) and expansion, default NBD exported-device path (`/dev/nbdN`), explicit loop compatibility path, attachment lease validation, online FS growth |
+| NBD data path | Implemented, default; kernel validation pending | Protocol, server, route cache, quorum timeout, lease-aware sequences/quorum reads, device lifecycle; no privileged kernel/Kind validation |
 | Operator | Implemented | Seven CRDs, finalizer/owner ref, status mirror, snapshot/group and autopilot rule reconciliation; unit tests with fake control API; PVC clone helper only |
 | Autopilot | Implemented, opt-in | Rule CRD/engine, selectors/conditions, four actions, cooldown, limits, dry-run, approvals, retries/backoff, failure alerts, audit history; rule/safety tests (27), plus e2e/metrics/CLI/unit coverage (50 new Phase 4 tests) |
 | CLI | Implemented | `version`, `discover`, `agent`, `controller`, `csi`, `operator`, `status`, `metrics`, `autopilot` |
 | Metrics/health HTTP | Implemented | `/metrics` enhanced with node/volume/pool/replica/autopilot families; provider-backed `/status` and `/audit`; unit/integration tests |
-| Deploy manifests | Written | CRDs include `VolumeSnapshot`, `VolumeGroupSnapshot`, `AutopilotRule`; RBAC extended; five example `AutopilotRule` manifests; Kind validation covered earlier volume CRDs |
+| Deploy manifests | Written, partially validated | CRDs include `VolumeSnapshot`, `VolumeGroupSnapshot`, `AutopilotRule`; RBAC extended; five example `AutopilotRule` manifests; `deploy/csi.yaml` has a privileged LVM node DaemonSet with `KSP_DATA_PATH=nbd` and a `--controller-only` controller Deployment (no local pool/device mounts); Kind script validates real LVM volumes only |
+
+## LVM migration update
+
+- The local storage layer is LVM-only: the agent pool is an LVM volume group
+  with a thin pool. The agent provisions Kubernetes volumes as thin logical
+  volumes, snapshots and clones as thin snapshots, and resizes with
+  `lvextend`/`lvreduce`. `storage_backend` and `KSP_STORAGE_BACKEND` were
+  removed; `PoolEngine::open_lvm` rejects pool directories without `lvm.json`.
+- The CSI node plugin stages either the replicated NBD export or the host LV
+  device (`/dev/<vg>/<lv>`) and grows the filesystem after LV extension; the
+  separate loop-backed image staging path was removed.
+- Distribution is unchanged in role and now targets LVM replicas on each host:
+  the control plane places replicas across hosts/failure domains, replicates
+  writes with quorum, epochs, leases and fencing, coordinates snapshots,
+  clones, group snapshots and online resize across replicas, and rebuilds lost
+  replicas as new LVs.
+- `tests/lvm_tests.rs` adds 22 integration tests and `src/storage/lvm.rs` adds
+  13 unit tests; agent authorization tests add one test for `/dev/<vg>/<lv>`
+  targets and mount-backend tests add one LVM device-validation test.
+- LVM pool open reconciles metadata against `lvs`: missing or undersized
+  expected LVs fail startup, and unreferenced managed-prefix LVs left by a
+  crash are removed after verification. CSI `--controller-only` serves
+  Identity/Controller without opening a local pool, and the node manifest
+  defaults to the replicated NBD data path.
+- Real LVM commands and privileged CSI mounts were not run in the development
+  environment (no `lvm2`, non-root); they are covered by command-recording tests
+  and the file-backed `FileLvmOps` implementation.
 
 ## Commands and results
 
@@ -34,14 +62,14 @@ cargo test --test snapshot_tests write_latency_benchmark_zero_one_ten_snapshots 
 ```
 
 - `cargo fmt --check`: clean.
-- `cargo test --all-targets`: 425 tests passed, 0 failed, 0 ignored, 0 warnings
-  (367 pre-Phase-4 + 50 Phase 4 + 8 audit regression tests). Breakdown: 192
-  library unit tests, 1 binary unit test and 232 integration tests — 3
-  autopilot_e2e + 13 autopilot_safety_tests + 14 autopilot_tests + 10 cli_tests
-  + 24 clone + 4 controlplane_flow + 8 e2e_failure_recovery + 14
-  failure_domain_placement + 16 fencing_enforcement + 22 group_snapshot + 8
-  metrics_tests + 6 nbd_data_path + 40 replication_correctness + 26 resize +
-  24 snapshot.
+- `cargo test --all-targets`: 462 tests passed, 0 failed, 0 ignored, 0 warnings
+  (425 previous tests + 15 new LVM unit tests + 22 new LVM integration tests).
+  Breakdown: 207 library unit tests, 1 binary unit test and 254 integration
+  tests — 3 autopilot_e2e + 13 autopilot_safety_tests + 14 autopilot_tests +
+  10 cli_tests + 24 clone + 4 controlplane_flow + 8 e2e_failure_recovery + 14
+  failure_domain_placement + 16 fencing_enforcement + 22 group_snapshot + 22
+  lvm_tests + 8 metrics_tests + 6 nbd_data_path + 40 replication_correctness +
+  26 resize + 24 snapshot.
 - `cargo clippy --all-targets -- -D warnings`: clean.
 - `cargo build --release`: succeeds.
 - Post-Phase-4 audit fixes: heartbeat usage now reports allocated bytes and
@@ -60,15 +88,18 @@ cargo test --test snapshot_tests write_latency_benchmark_zero_one_ten_snapshots 
   49.6us, 1 snapshot 50.7us (1.02x), 10 snapshots 50.4us (1.02x)`.
 
 Earlier Kind validation (`scripts/kind-validate.sh`) ran the controller, three
-local agents and the operator against a live Kind cluster. It verified CRD
-creation, `StorageVolume` reconciliation into a real volume, two replica images
-in agent pool directories, status mirroring, finalizer protection, and volume
-and finalizer removal on delete. It was not rerun for the new snapshot/group
-CRDs or for snapshot, clone and resize CSI flows in this phase.
+local agents and the operator against a live Kind cluster. The script now
+requires root, `lvm2` and an existing volume group (default `ksp`, override
+with `KSP_LVM_VG`) and validates real LVM logical volumes. It verified CRD
+creation, `StorageVolume` reconciliation, replica LVs, status mirroring,
+finalizer protection, and LV and finalizer removal on delete. It was not
+rerun for the new snapshot/group CRDs, snapshot/clone/resize CSI flows, CSI
+pods or NBD devices in this pass.
 
-Not validated in Kind: CSI container images, CSI sidecars, pod mounts, loop
-devices and the new snapshot/clone/resize CSI paths. Those need a built image
-and privileged DaemonSet plus the upstream CSI sidecars.
+Not validated in Kind: CSI container images, CSI sidecars, pod mounts, LVM
+staging/NBD attachment inside CSI pods and the snapshot/clone/resize CSI
+paths. Those need a built image, a privileged DaemonSet with host devices,
+kernel NBD support and the upstream CSI sidecars.
 
 ## Tests present
 
@@ -77,6 +108,12 @@ and privileged DaemonSet plus the upstream CSI sidecars.
   resolution, eligibility.
 - Engine: metadata snapshot/journal recovery, torn tail truncation, extent
   allocation, checksum errors, capacity limits, concurrency, compaction.
+- LVM: command-recording tests for VG/thin-pool setup, thin volume commands,
+  thin snapshot/clone, resize deactivate/reduce/reactivate, delete, `lvs`
+  stats/name/size parsing, path/name validation and missing LVs; `FileLvmOps`
+  integration tests for pool I/O, orphan/missing-LV crash reconciliation,
+  persistence, fencing, snapshots, clones, resize, agent paths, non-LVM pool
+  rejection and CSI staging (`tests/lvm_tests.rs`, 22 tests).
 - Agent: create/write/read/status/expand/delete, stale epoch fencing, invalid
   ids, raw device rejection, checksum error metric, health and inventory.
 - Replication: quorum writes, failure handling, fencing, replica sync,
@@ -159,11 +196,12 @@ and privileged DaemonSet plus the upstream CSI sidecars.
 
 ## Known gaps and limitations
 
-1. Pod I/O is local through the loop device by default and is not replicated.
-   `KSP_DATA_PATH=nbd` implements the Phase 2 replicated NBD data path with
+1. Pod I/O defaults to the replicated NBD path (`KSP_DATA_PATH=nbd`) with
    leases, per-write sequences, committed-sequence quorum reads, CSI lease
    validation and device cleanup, but real kernel NBD attachment and Kind CSI
    validation are still not done. See `docs/PHASE2_IMPLEMENTATION.md`.
+   `KSP_DATA_PATH=loop` is an explicit compatibility path that goes directly
+   to the local LV/image device and is not replicated.
 2. Snapshot, clone and group snapshot features are opt-in through
    `KSP_ENABLE_SNAPSHOTS` (default false) and return `UNIMPLEMENTED` or
    `FailedPrecondition` while disabled. Online resize is always available.
@@ -175,15 +213,17 @@ and privileged DaemonSet plus the upstream CSI sidecars.
    the maximum per-volume quorum committed sequence, not a cross-volume
    transaction; cleanup on failure is best effort.
 5. Source volume deletion materializes and removes engine snapshots, but
-   retained control-plane snapshot metadata can leave agent snapshot files
+   retained control-plane snapshot metadata can leave agent snapshot resources
    behind because target resolution requires the source volume.
 6. Operator polls the API server; it does not use a watch-based controller.
    It reconciles snapshot/group CRDs and exposes `reconcile_pvc_clone`, but does
    not watch PVCs or auto-provision clones. Deploy manifests do not include
    upstream CSI sidecars. Phase 3 CRDs/RBAC and CSI behavior were not exercised
    in Kind in this pass.
-7. Loop-device mounting requires root, host `/dev`, and
-   `KSP_ENABLE_LOOP_MOUNTS=true`. It was not exercised on a live node in Kind.
+7. Mount operations (LVM LV staging and exported NBD device staging) require
+   root, host `/dev` and `KSP_ENABLE_LOOP_MOUNTS=true`; the default NBD path
+   additionally needs the kernel `nbd` module and `/dev/nbd*`. None were
+   exercised on a live node in Kind.
 8. Real physical disks are discovered read-only. Automatic disk partitioning
    or formatting is not implemented by design.
 9. Shared token auth only; no mTLS or per-node identity.

@@ -155,23 +155,12 @@ impl MountBackend for FakeBackend {
     fn is_mounted(&self, path: &str) -> bool {
         self.mounted.lock().unwrap().contains(path)
     }
-    fn stage(&self, _image: &str, staging: &str, _fs_type: &str) -> Result<(), AppError> {
-        self.mounted.lock().unwrap().insert(staging.to_string());
-        Ok(())
-    }
-    fn unstage(&self, _image: &str, staging: &str) -> Result<(), AppError> {
-        self.mounted.lock().unwrap().remove(staging);
-        Ok(())
-    }
     fn publish(&self, _staging: &str, target: &str, _readonly: bool) -> Result<(), AppError> {
         self.mounted.lock().unwrap().insert(target.to_string());
         Ok(())
     }
     fn unpublish(&self, target: &str) -> Result<(), AppError> {
         self.mounted.lock().unwrap().remove(target);
-        Ok(())
-    }
-    fn expand(&self, _image: &str, _path: &str, _fs_type: &str) -> Result<(), AppError> {
         Ok(())
     }
     fn stats(&self, _path: &str) -> Result<VolumeStats, AppError> {
@@ -261,7 +250,6 @@ async fn fixture(node_name: &str, lease_ttl_ms: u64) -> Fixture {
     let exporter = Arc::new(FakeExporter::default());
     let csi = CsiNode::new(
         node_name,
-        node.service.pool_dir(),
         Arc::clone(&node.service),
         Arc::clone(&backend) as Arc<dyn MountBackend>,
         Arc::new(Metrics::new()),
@@ -605,7 +593,6 @@ async fn node_stage_rejects_lease_held_by_another_node() {
     let exporter = Arc::new(FakeExporter::default());
     let csi_b = CsiNode::new(
         "node-b",
-        node_b.service.pool_dir(),
         Arc::clone(&node_b.service),
         Arc::clone(&backend) as Arc<dyn MountBackend>,
         Arc::new(Metrics::new()),
@@ -662,7 +649,6 @@ async fn two_nodes_cannot_stage_the_same_volume_simultaneously() {
     let exporter_b = Arc::new(FakeExporter::default());
     let csi_b = CsiNode::new(
         "node-b",
-        node_b.service.pool_dir(),
         Arc::clone(&node_b.service),
         Arc::new(FakeBackend::default()) as Arc<dyn MountBackend>,
         Arc::new(Metrics::new()),
@@ -738,7 +724,6 @@ async fn stage_without_validator_keeps_legacy_behavior() {
     let exporter = Arc::new(FakeExporter::default());
     let csi = CsiNode::new(
         "node-a",
-        node.service.pool_dir(),
         Arc::clone(&node.service),
         Arc::clone(&backend) as Arc<dyn MountBackend>,
         Arc::new(Metrics::new()),

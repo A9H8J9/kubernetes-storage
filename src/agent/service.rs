@@ -48,7 +48,8 @@ impl AgentService {
         let pool_dir = pool_dir.into();
         let authorizer = Authorizer::new("node-agent", &pool_dir)
             .with_token(config.auth_token.clone())
-            .with_mount_operations(config.enable_loop_mounts);
+            .with_mount_operations(config.enable_loop_mounts)
+            .with_lvm_vg(config.lvm_vg.clone());
         Self {
             node_name: config.node_name.clone(),
             pool_dir,
@@ -736,7 +737,8 @@ impl AgentService {
     }
 
     pub fn replica_path(&self, volume_id: &str) -> String {
-        crate::engine::pool::volume_data_path(&self.pool_dir, volume_id)
+        self.engine
+            .replica_path(volume_id)
             .to_string_lossy()
             .to_string()
     }
